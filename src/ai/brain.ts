@@ -50,6 +50,20 @@ export interface CopilotChatContext {
   simPairDirectives?: Record<string, any>;
 }
 
+// ── Highest to Lowest Priority Gemini Model Cascade ─────────────────────────
+export const GEMINI_MODEL_CASCADE = [
+  'gemini-4-carbon',
+  'gemini-4-argon',
+  'gemini-4-neon',
+  'gemini-4-hydrogen',
+  'gemini-3.8-flash',
+  'gemini-3.6-flash',
+] as const;
+
+let cachedHighestOperationalModel: string | null = null;
+let lastModelDiscoveryAt = 0;
+const MODEL_DISCOVERY_TTL_MS = 5 * 60 * 1000; // 5-minute TTL before re-probing top tiers
+
 export class LocalAIBrain {
   private activeProvider: string;
   private bridgeInFlight = false;
@@ -533,9 +547,9 @@ export class LocalAIBrain {
     if (!apiKey || apiKey.startsWith('your_')) {
       throw new Error('Missing or placeholder GEMINI_API_KEY');
     }
-    let model = (aiSettings.model || config.GEMINI_MODEL || 'gemini-4-argon').replace(/^models\//, '').trim();
-    if (model === 'gemini-4' || model === 'gemini 4' || model === 'gemini4') {
-      model = 'gemini-4-argon';
+    let configuredModel = (aiSettings.model || config.GEMINI_MODEL || '').replace(/^models\//, '').trim();
+    if (configuredModel === 'gemini-4' || configuredModel === 'gemini 4' || configuredModel === 'gemini4') {
+      configuredModel = 'gemini-4-carbon';
     }
     const projectId = (config as any).VERTEX_PROJECT_ID || process.env.VERTEX_PROJECT_ID || '782261089175';
     const keyCandidates = Array.from(new Set([
@@ -547,19 +561,31 @@ export class LocalAIBrain {
 
     const prompt = this.buildPrompt(signal, role, directives);
 
-    const modelCandidates = Array.from(new Set([
-      model,
-      'gemini-2.5-flash',
-      'gemini-1.5-flash',
-    ])).filter(Boolean);
+    // Build intelligent waterfall cascade:
+    // If we have a verified operational model that succeeded recently, prioritize it to ensure zero trade execution latency.
+    const isCacheFresh = Boolean(cachedHighestOperationalModel && (Date.now() - lastModelDiscoveryAt < MODEL_DISCOVERY_TTL_MS));
+    const modelCandidates: string[] = [];
+
+    if (isCacheFresh && cachedHighestOperationalModel) {
+      modelCandidates.push(cachedHighestOperationalModel);
+    }
+    for (const m of GEMINI_MODEL_CASCADE) {
+      if (!modelCandidates.includes(m)) {
+        modelCandidates.push(m);
+      }
+    }
+    if (configuredModel && configuredModel !== 'auto' && !modelCandidates.includes(configuredModel)) {
+      modelCandidates.unshift(configuredModel);
+    }
 
     let response: any = null;
     let lastErr: any = null;
     for (const mod of modelCandidates) {
       for (const key of keyCandidates) {
         const urls = [
-          `https://generativelanguage.googleapis.com/v1beta/models/${mod}:generateContent?key=${key}`,
           `https://aiplatform.googleapis.com/v1/projects/${projectId}/locations/global/publishers/google/models/${mod}:generateContent?key=${key}`,
+          `https://aiplatform.googleapis.com/v1/projects/${projectId}/locations/us-central1/publishers/google/models/${mod}:generateContent?key=${key}`,
+          `https://generativelanguage.googleapis.com/v1beta/models/${mod}:generateContent?key=${key}`,
         ];
         for (const url of urls) {
           try {
@@ -574,7 +600,14 @@ export class LocalAIBrain {
               },
               { timeout: 8000 },
             );
-            if (response?.data?.candidates?.[0]?.content?.parts?.[0]?.text) break;
+            if (response?.data?.candidates?.[0]?.content?.parts?.[0]?.text) {
+              if (cachedHighestOperationalModel !== mod) {
+                logger.info(`🧠 [AI BRAIN: GEMINI] Active highest operational model selected: "${mod}"`);
+                cachedHighestOperationalModel = mod;
+                lastModelDiscoveryAt = Date.now();
+              }
+              break;
+            }
           } catch (err: any) {
             lastErr = err;
           }
@@ -1395,6 +1428,7 @@ When the user asks questions about the market, specific tokens (like SUI or BTC)
       for (const k of keyCandidates) {
         const urls = [
           `https://aiplatform.googleapis.com/v1/projects/${projectId}/locations/global/publishers/google/models/${encodeURIComponent(mod)}:generateContent?key=${k}`,
+          `https://aiplatform.googleapis.com/v1/projects/${projectId}/locations/us-central1/publishers/google/models/${encodeURIComponent(mod)}:generateContent?key=${k}`,
           `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(mod)}:generateContent?key=${k}`
         ];
         for (const url of urls) {
@@ -1439,23 +1473,20 @@ When the user asks questions about the market, specific tokens (like SUI or BTC)
       if (text) return text;
     } catch (err: any) {
       const errMsg = err.response?.data?.error?.message || err.message;
-      logger.warn(`AI Copilot Gemini failed with model "${targetModel}" (${errMsg}).`);
-      // If 429 quota exhaustion, immediately throw to allow Tier 2 fast fallback
-      if (err.response?.status === 429 || String(errMsg).includes('Quota') || String(errMsg).includes('quota')) {
-        throw new Error(`Gemini 429 Quota Exceeded: ${errMsg}`);
-      }
-      const fallbacks = ['gemini-4-argon', 'gemini-3.8-flash', 'gemini-3.7-flash', 'gemini-flash-lite-latest'];
-      for (const fb of fallbacks) {
+      logger.warn(`AI Copilot Gemini failed with model "${targetModel}" (${errMsg}). Cascading to available tiers...`);
+      for (const fb of GEMINI_MODEL_CASCADE) {
         if (fb === targetModel) continue;
         try {
           const resFallback = await callEndpoint(fb);
           const fallbackText = resFallback.data?.candidates?.[0]?.content?.parts?.[0]?.text;
           if (fallbackText) {
-            logger.info(`AI Copilot successfully responded using fallback model "${fb}".`);
+            logger.info(`AI Copilot successfully responded using cascade model "${fb}".`);
+            cachedHighestOperationalModel = fb;
+            lastModelDiscoveryAt = Date.now();
             return fallbackText;
           }
         } catch (e: any) {
-          logger.warn(`AI Copilot fallback to "${fb}" failed: ${e.response?.data?.error?.message || e.message}`);
+          // Continue cascading to next priority model
         }
       }
       throw err;
