@@ -27,6 +27,7 @@ import { telegramNotifier } from './notify/telegram';
 import { resolveNodeApiKey } from './utils/node-key-resolver';
 import { mcpClient } from './mcp/client';
 import { smaReversalEngine } from './engine/sma-reversal-engine';
+import { decibelPriceFeed } from './pipeline/decibel-price-feed';
 
 let isRunning = false;
 let mainLoopTimer: NodeJS.Timeout | null = null;
@@ -124,38 +125,33 @@ async function runTradingCycle(): Promise<void> {
             ? mcpPrice.change24h
             : ((typeof existingMkt?.change24h === 'number') ? existingMkt.change24h : undefined);
 
-          // Authoritative current price resolution:
-          // Priority 1: Latest fresh kline close (real market structure)
-          // Priority 2: Live Decibel on-chain / Bybit markPrice from MCP (if consistent)
+          // Authoritative on-chain current price resolution:
+          // In real on-chain execution, Decibel DEX markPrice is the sovereign execution reality.
+          // Priority 1: Live Decibel on-chain markPrice from MCP
+          // Priority 2: In-memory live Decibel price feed
           // Priority 3: Existing verified market price
-          // Priority 4: Dynamic DEFAULT_PAIR_PRICES fallback
+          // Priority 4: Fresh kline close
+          // Priority 5: Dynamic DEFAULT_PAIR_PRICES fallback
           const klineLastClose = (klines.length > 0 && klines[klines.length - 1].close > 0)
             ? klines[klines.length - 1].close
             : 0;
 
-          const existingPx = existingMkt?.markPrice;
-          let candidatePx = (mcpPrice?.markPrice && mcpPrice.markPrice > 0)
+          const onChainPx = (mcpPrice?.markPrice && mcpPrice.markPrice > 0)
             ? mcpPrice.markPrice
-            : (existingPx && existingPx > 0 && Math.abs(existingPx - 10) > 0.001 ? existingPx : 0);
+            : (decibelPriceFeed.getPrice(symbol)?.markPrice || 0);
 
-          // If candidate price diverges > 15% from fresh kline close, prefer kline close
-          if (klineLastClose > 0 && candidatePx > 0) {
-            const div = Math.abs(candidatePx - klineLastClose) / klineLastClose * 100;
-            if (div > 15) {
-              logger.warn(`🚨 [V3 PRICE DIVERGENCE] candidatePx ($${candidatePx}) diverged ${div.toFixed(1)}% from kline close ($${klineLastClose}) for ${symbol}! Using kline close.`);
-              candidatePx = klineLastClose;
-            }
-          }
+          const existingPx = existingMkt?.markPrice;
+          let currentPrice = onChainPx > 0
+            ? onChainPx
+            : (existingPx && existingPx > 0 && Math.abs(existingPx - 10) > 0.001
+                ? existingPx
+                : (klineLastClose > 0 ? klineLastClose : (DEFAULT_PAIR_PRICES[symbol] || 1.0)));
 
-          let currentPrice = candidatePx > 0 ? candidatePx : klineLastClose;
-          if (!currentPrice || currentPrice <= 0) {
-            currentPrice = DEFAULT_PAIR_PRICES[symbol] || 1.0;
-          }
-
-          // Scale reconciliation guard: If klines were seeded with an old/mismatched scale, normalize them
+          // Scale reconciliation guard: Klines MUST strictly reflect the live on-chain execution price.
+          // If klines diverge by > 0.5% from current on-chain price, rescale all bars immediately.
           if (klines.length > 0 && currentPrice > 0) {
             const klineClose = klines[klines.length - 1].close;
-            if (klineClose > 0 && (klineClose > currentPrice * 2.0 || klineClose < currentPrice * 0.5)) {
+            if (klineClose > 0 && Math.abs(klineClose - currentPrice) / currentPrice > 0.005) {
               const ratio = currentPrice / klineClose;
               for (const k of klines) {
                 k.open *= ratio;
@@ -183,6 +179,20 @@ async function runTradingCycle(): Promise<void> {
                 closeTime: b.t + 3600000,
               }))
             : undefined;
+
+          // Reconcile 1h cached bars to live on-chain price scale
+          if (cached1hBars && cached1hBars.length > 0 && currentPrice > 0) {
+            const h1Close = cached1hBars[cached1hBars.length - 1].close;
+            if (h1Close > 0 && Math.abs(h1Close - currentPrice) / currentPrice > 0.005) {
+              const ratio = currentPrice / h1Close;
+              for (const k of cached1hBars) {
+                k.open *= ratio;
+                k.high *= ratio;
+                k.low *= ratio;
+                k.close *= ratio;
+              }
+            }
+          }
 
           const simDir = getSimPairDirective(symbol);
           const orderflow = simDir?.orderflow;
@@ -290,6 +300,8 @@ async function runTradingCycle(): Promise<void> {
           const finalHigh24h = (mcpPrice?.high24h !== undefined && mcpPrice.high24h > 0) ? mcpPrice.high24h : ((existingMarket?.high24h !== undefined && existingMarket.high24h > 0) ? existingMarket.high24h : high24h);
           const finalLow24h = (mcpPrice?.low24h !== undefined && mcpPrice.low24h > 0) ? mcpPrice.low24h : ((existingMarket?.low24h !== undefined && existingMarket.low24h > 0) ? existingMarket.low24h : low24h);
           const finalUpdatedAt = Date.now();
+          const validSimFast = (simDir?.currentFastSma && Math.abs(simDir.currentFastSma - finalMarkPrice) / finalMarkPrice <= 0.08) ? simDir.currentFastSma : undefined;
+          const validSimSlow = (simDir?.currentSlowSma && Math.abs(simDir.currentSlowSma - finalMarkPrice) / finalMarkPrice <= 0.08) ? simDir.currentSlowSma : undefined;
 
           agentState.markets[symbol] = {
             symbol,
@@ -311,13 +323,15 @@ async function runTradingCycle(): Promise<void> {
             robustIsland: {
               fastPeriod: simDir?.fastPeriod || ind.fastSmaPeriod,
               slowPeriod: simDir?.slowPeriod || ind.slowSmaPeriod,
-              currentFastSma: simDir?.currentFastSma || ind.ema9,
-              currentSlowSma: simDir?.currentSlowSma || ind.ema21,
-              smaSpreadPct: simDir?.smaSpreadPct !== undefined ? Number(simDir.smaSpreadPct) : Number((((ind.ema9 - ind.ema21) / (finalMarkPrice || 1)) * 100).toFixed(2)),
+              currentFastSma: validSimFast || ind.smaFast || ind.ema9,
+              currentSlowSma: validSimSlow || ind.smaSlow || ind.ema21,
+              smaSpreadPct: (validSimFast && validSimSlow)
+                ? (simDir?.smaSpreadPct !== undefined ? Number(simDir.smaSpreadPct) : Number((((validSimFast - validSimSlow) / (finalMarkPrice || 1)) * 100).toFixed(2)))
+                : Number(((((ind.smaFast || ind.ema9) - (ind.smaSlow || ind.ema21)) / (finalMarkPrice || 1)) * 100).toFixed(2)),
               smaAlignment: simDir?.smaAlignment || (ind.ema9 >= ind.ema21 ? 'BULLISH_ALIGN' : 'BEARISH_ALIGN'),
               wfe: simDir?.wfe !== undefined ? Number(simDir.wfe) : 0.88,
               robustScore: simDir?.robustScore !== undefined ? Number(simDir.robustScore) : 85,
-              source: simDir?.fastPeriod ? 'SIM_LAB' : 'STANDALONE_LOCAL',
+              source: (validSimFast && simDir?.fastPeriod) ? 'SIM_LAB' : 'STANDALONE_LOCAL',
             },
             imbalance: (orderflow as any)?.orderflowImbalancePct !== undefined
               ? Number((orderflow as any).orderflowImbalancePct)

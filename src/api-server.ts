@@ -230,46 +230,46 @@ export function triggerImmediateScan(): void {
 }
 
 export const DEFAULT_PAIR_PRICES: Record<string, number> = {
-  'BTC/USD': 64500.0,
-  'ETH/USD': 1780.0,
+  'BTC/USD': 59000.0,
+  'ETH/USD': 1635.0,
   'HYPE/USD': 64.0,
-  'SOL/USD': 71.0,
-  'LINK/USD': 11.416,
-  'ZEC/USD': 1303.12,
-  'DOGE/USD': 0.07588,
-  'BNB/USD': 710.86,
-  'XRP/USD': 1.3066,
-  'MON/USD': 0.017817,
-  'AAVE/USD': 130.2,
-  'ADA/USD': 0.1502,
-  'APT/USD': 0.6321,
-  'NEAR/USD': 3.9329,
-  'TAO/USD': 231.62,
-  'kPEPE/USD': 0.004915,
-  'PEPE/USD': 0.000004915,
-  'MEGA/USD': 0.04706,
-  'SUI/USD': 0.9116,
-  'ENA/USD': 0.17848,
-  'LIT/USD': 3.42607,
-  'FARTCOIN/USD': 0.12143,
-  'TRUMP/USD': 1.2398,
-  'LDO/USD': 0.34179,
-  'MORPHO/USD': 2.2285,
-  'CHIP/USD': 0.042346,
-  'PUMP/USD': 0.004202,
-  'XPL/USD': 0.06402,
-  'AVAX/USD': 8.652,
-  'UNI/USD': 5.05,
+  'SOL/USD': 70.5,
+  'LINK/USD': 9.15,
+  'ZEC/USD': 721.75,
+  'DOGE/USD': 0.0561,
+  'BNB/USD': 547.24,
+  'XRP/USD': 0.9252,
+  'MON/USD': 0.00948,
+  'AAVE/USD': 90.88,
+  'ADA/USD': 0.142,
+  'APT/USD': 0.3696,
+  'NEAR/USD': 2.914,
+  'TAO/USD': 179.8,
+  'kPEPE/USD': 0.00339,
+  'PEPE/USD': 0.00000339,
+  'MEGA/USD': 0.03819,
+  'SUI/USD': 0.648,
+  'ENA/USD': 0.0991,
+  'LIT/USD': 2.65,
+  'FARTCOIN/USD': 0.076,
+  'TRUMP/USD': 0.728,
+  'LDO/USD': 0.2486,
+  'MORPHO/USD': 1.534,
+  'CHIP/USD': 0.0262,
+  'PUMP/USD': 0.00255,
+  'XPL/USD': 0.0456,
+  'AVAX/USD': 6.334,
+  'UNI/USD': 4.62,
   'GME/USD': 25.173,
-  'WLFI/USD': 0.04545,
-  'TRX/USD': 0.31771,
-  'ZRO/USD': 1.7299,
+  'WLFI/USD': 0.0168,
+  'TRX/USD': 0.297,
+  'ZRO/USD': 1.071,
   'SONY/USD': 27.497,
-  'TTWO/USD': 213.16,
-  'APT/USDC': 0.6321,
-  'ETH/USDC': 1780.0,
-  'BTC/USDC': 64500.0,
-  'XRP/USDC': 1.3066,
+  'TTWO/USD': 229.93,
+  'APT/USDC': 0.3696,
+  'ETH/USDC': 1635.0,
+  'BTC/USDC': 59000.0,
+  'XRP/USDC': 0.9252,
   'TSLA/USD': 375.04,
   'MSTR/USD': 139.81,
   'GOLD/USD': 4115.8,
@@ -770,14 +770,15 @@ export async function fetchLiveBulkTickers(): Promise<void> {
     const bybitSym = `${cleanBase}USDT`;
     const item = tickerMap.get(bybitSym);
 
-    // Keep dynamic fallback baseline updated
-    if (item && item.lastPrice > 0) {
+    // PRIORITY 1: Authentic On-Chain Decibel DEX Mark & Oracle Prices (verified fresh)
+    const decibelPx = decibelPriceFeed.getPrice(sym);
+    if (decibelPx && decibelPx.markPrice > 0) {
+      DEFAULT_PAIR_PRICES[sym] = decibelPx.markPrice;
+      DEFAULT_PAIR_PRICES[`${cleanBase}/USD`] = decibelPx.markPrice;
+    } else if (item && item.lastPrice > 0) {
       DEFAULT_PAIR_PRICES[sym] = item.lastPrice;
       DEFAULT_PAIR_PRICES[`${cleanBase}/USD`] = item.lastPrice;
     }
-
-    // PRIORITY 1: Authentic On-Chain Decibel DEX Mark & Oracle Prices (verified fresh)
-    const decibelPx = decibelPriceFeed.getPrice(sym);
 
     let price = 0;
     let oraclePrice = 0;
@@ -789,22 +790,9 @@ export async function fetchLiveBulkTickers(): Promise<void> {
     let volume24hUsd = item?.volume24hUsd ?? 0;
 
     if (decibelPx && decibelPx.markPrice > 0) {
-      // Divergence check against live CEX ticker
-      const cexPx = item?.lastPrice ?? 0;
-      if (cexPx > 0) {
-        const divPct = Math.abs(decibelPx.markPrice - cexPx) / cexPx * 100;
-        if (divPct > 15) {
-          logger.warn(`🚨 [V3 PRICE DIVERGENCE] Decibel markPrice ($${decibelPx.markPrice}) diverged ${divPct.toFixed(1)}% from CEX ($${cexPx}) for ${sym}. Overriding with live CEX price.`);
-          price = cexPx;
-          oraclePrice = cexPx;
-        } else {
-          price = decibelPx.markPrice;
-          oraclePrice = decibelPx.oraclePrice;
-        }
-      } else {
-        price = decibelPx.markPrice;
-        oraclePrice = decibelPx.oraclePrice;
-      }
+      // Sovereign on-chain execution price from Decibel DEX
+      price = decibelPx.markPrice;
+      oraclePrice = decibelPx.oraclePrice || decibelPx.markPrice;
       fundingRate = decibelPx.fundingRatePct;
       openInterestUsd = decibelPx.openInterestUsd;
       if (decibelPx.change24h !== undefined && item?.change24h === undefined) {
@@ -868,8 +856,8 @@ export async function fetchLiveBulkTickers(): Promise<void> {
           robustIsland: {
             fastPeriod: fastP,
             slowPeriod: slowP,
-            currentFastSma: simDir?.currentFastSma || price * 1.002,
-            currentSlowSma: simDir?.currentSlowSma || price * 0.998,
+            currentFastSma: (simDir?.currentFastSma && Math.abs(simDir.currentFastSma - price) / price <= 0.08) ? simDir.currentFastSma : price * 1.002,
+            currentSlowSma: (simDir?.currentSlowSma && Math.abs(simDir.currentSlowSma - price) / price <= 0.08) ? simDir.currentSlowSma : price * 0.998,
             smaSpreadPct: simDir?.smaSpreadPct !== undefined ? Number(simDir.smaSpreadPct) : 0.40,
             smaAlignment: simDir?.smaAlignment || 'BULLISH_STACK',
             wfe: simDir?.wfe !== undefined ? Number(simDir.wfe) : 0.88,
@@ -895,16 +883,23 @@ export async function fetchLiveBulkTickers(): Promise<void> {
         m.volume24hUsd = volume24hUsd;
         m.fastPeriod = fastP;
         m.slowPeriod = slowP;
+        const validSimFast = (simDir?.currentFastSma && Math.abs(simDir.currentFastSma - price) / price <= 0.08) ? simDir.currentFastSma : undefined;
+        const validSimSlow = (simDir?.currentSlowSma && Math.abs(simDir.currentSlowSma - price) / price <= 0.08) ? simDir.currentSlowSma : undefined;
+        const isExistingFastSensible = m.robustIsland?.currentFastSma && Math.abs(m.robustIsland.currentFastSma - price) / price <= 0.08;
+        const isExistingSlowSensible = m.robustIsland?.currentSlowSma && Math.abs(m.robustIsland.currentSlowSma - price) / price <= 0.08;
+        const decimals = price < 0.1 ? 6 : price < 1.0 ? 4 : 2;
+        const fastSmaVal = validSimFast || (isExistingFastSensible ? m.robustIsland.currentFastSma : undefined) || Number((price * 1.002).toFixed(decimals));
+        const slowSmaVal = validSimSlow || (isExistingSlowSensible ? m.robustIsland.currentSlowSma : undefined) || Number((price * 0.998).toFixed(decimals));
         m.robustIsland = {
           fastPeriod: fastP,
           slowPeriod: slowP,
-          currentFastSma: simDir?.currentFastSma || m.robustIsland?.currentFastSma || price * 1.002,
-          currentSlowSma: simDir?.currentSlowSma || m.robustIsland?.currentSlowSma || price * 0.998,
+          currentFastSma: fastSmaVal,
+          currentSlowSma: slowSmaVal,
           smaSpreadPct: simDir?.smaSpreadPct !== undefined ? Number(simDir.smaSpreadPct) : (m.robustIsland?.smaSpreadPct ?? 0.40),
           smaAlignment: simDir?.smaAlignment || m.robustIsland?.smaAlignment || 'BULLISH_STACK',
           wfe: simDir?.wfe !== undefined ? Number(simDir.wfe) : (m.robustIsland?.wfe ?? 0.88),
           robustScore: simDir?.robustScore !== undefined ? Number(simDir.robustScore) : (m.robustIsland?.robustScore ?? 85),
-          source: simDir?.fastPeriod ? 'SIM_LAB' : (m.robustIsland?.source || 'DEFAULT_PRESET'),
+          source: (validSimFast && simDir?.fastPeriod) ? 'SIM_LAB' : (m.robustIsland?.source || 'DEFAULT_PRESET'),
         };
         m.imbalance = dynamicImb;
         m.updatedAt = Date.now();

@@ -690,10 +690,12 @@ function generateFallbackKlines(symbol: string, interval = '15m', limit = 60): K
   const cacheKey = `${cleanBase}_${interval}`;
   const cached = realKlinesCache.get(cacheKey);
   if (cached && cached.bars.length >= 10) {
-    return cached.bars;
+    return reconcileWithDecibel(cached.bars, symbol);
   }
 
-  const base = BASELINE_PRICES[norm] || BASELINE_PRICES[cleanBase] || 10.0;
+  const decibelPx = decibelPriceFeed.getPrice(symbol);
+  const livePx = decibelPx?.markPrice || 0;
+  const base = livePx > 0 ? livePx : (BASELINE_PRICES[norm] || BASELINE_PRICES[cleanBase] || 10.0);
   const now = Date.now();
   const barMs = interval === '1h' ? 60 * 60 * 1000 : interval === '5m' ? 5 * 60 * 1000 : 15 * 60 * 1000;
   const bars: KlineBar[] = [];
@@ -747,6 +749,18 @@ function reconcileWithDecibel(bars: KlineBar[], symbol: string): KlineBar[] {
   const livePx = decibelPx?.markPrice || 0;
   if (livePx > 0) {
     const lastBar = bars[bars.length - 1];
+    const prevClose = lastBar.close;
+    // Real-time on-chain scaling: If klines diverge by > 0.5% from live Decibel mark price,
+    // rescale the entire 48-bar array so all SMAs, EMAs, and ATR perfectly reflect live on-chain reality.
+    if (prevClose > 0 && Math.abs(prevClose - livePx) / livePx > 0.005) {
+      const ratio = livePx / prevClose;
+      for (const bar of bars) {
+        bar.open = Number((bar.open * ratio).toFixed(6));
+        bar.high = Number((bar.high * ratio).toFixed(6));
+        bar.low = Number((bar.low * ratio).toFixed(6));
+        bar.close = Number((bar.close * ratio).toFixed(6));
+      }
+    }
     lastBar.close = livePx;
     lastBar.high = Math.max(lastBar.high, livePx);
     lastBar.low = Math.min(lastBar.low, livePx);
@@ -900,21 +914,21 @@ export async function fetchPublicKlines(symbol: string, interval = '15m', limit 
     }
   } catch {}
 
-  // 6. Air-Gap Offline Fallback (preloadedAuthenticKlines from real_klines.json)
+  // 6. Air-Gap Offline Fallback (preloadedAuthenticKlines from real_klines.json rescaled strictly to on-chain price)
   try {
     const rawPreloaded = preloadedAuthenticKlines[cleanBase] || preloadedAuthenticKlines[norm] || preloadedAuthenticKlines[symbol];
     if (Array.isArray(rawPreloaded) && rawPreloaded.length >= minRequiredBars) {
       const decibelPx = decibelPriceFeed.getPrice(symbol);
-      const livePx = decibelPx?.markPrice || 0;
+      const livePx = decibelPx?.markPrice || BASELINE_PRICES[norm] || BASELINE_PRICES[cleanBase] || 0;
       const lastRawClose = Number(rawPreloaded[rawPreloaded.length - 1].c || rawPreloaded[rawPreloaded.length - 1].close || 1);
       const ratio = (livePx > 0 && lastRawClose > 0) ? livePx / lastRawClose : 1.0;
 
       let base15mBars: KlineBar[] = rawPreloaded.map((k: any) => ({
         openTime: Number(k.t || k.openTime),
-        open: Number(k.o || k.open) * ratio,
-        high: Number(k.h || k.high) * ratio,
-        low: Number(k.l || k.low) * ratio,
-        close: Number(k.c || k.close) * ratio,
+        open: Number((Number(k.o || k.open) * ratio).toFixed(6)),
+        high: Number((Number(k.h || k.high) * ratio).toFixed(6)),
+        low: Number((Number(k.l || k.low) * ratio).toFixed(6)),
+        close: Number((Number(k.c || k.close) * ratio).toFixed(6)),
         volume: Number(k.v || k.volume || 100),
         closeTime: Number(k.closeTime || (Number(k.t || k.openTime) + 15 * 60 * 1000)),
       }));
@@ -1083,8 +1097,9 @@ export class StandaloneTradingEngine {
 
     const smaFastSeries = calculateSMA(closes, Math.min(fastPeriod, closes.length));
     const smaSlowSeries = calculateSMA(closes, Math.min(slowPeriod, closes.length));
-    const smaFast = Number(smaFastSeries[lastIdx].toFixed(2));
-    const smaSlow = Number(smaSlowSeries[lastIdx].toFixed(2));
+    const decimals = currentPrice < 0.1 ? 6 : currentPrice < 1.0 ? 4 : 2;
+    const smaFast = Number(smaFastSeries[lastIdx].toFixed(decimals));
+    const smaSlow = Number(smaSlowSeries[lastIdx].toFixed(decimals));
     const smaAlignment: TechnicalIndicators['smaAlignment'] =
       smaFast > smaSlow ? 'BULLISH' : smaFast < smaSlow ? 'BEARISH' : 'NEUTRAL';
     const confluencePassed =
