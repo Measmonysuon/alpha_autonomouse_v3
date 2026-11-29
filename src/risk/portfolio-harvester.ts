@@ -398,8 +398,7 @@ export class PortfolioHarvester {
         }
       } else {
         // Branch 2: Robust Island Dynamic Amber Band Gap Harvest (Default: SMA_DYNAMIC_GAP)
-        // Strictly gated to trades that are currently profitable:
-        if (isRobustHarvestTrade && currentPrice > 0 && isEligibleForTakeProfit) {
+        if (isRobustHarvestTrade && currentPrice > 0) {
           if (!trade.peakPrice) trade.peakPrice = trade.entryPrice;
           if (isLong) {
             if (currentPrice > trade.peakPrice) trade.peakPrice = currentPrice;
@@ -415,57 +414,79 @@ export class PortfolioHarvester {
           let gap30 = trade.gap30Price;
           let gap50 = trade.gap50Price;
 
-          try {
-            const { getPairRollingDirectives } = require('../pipeline/sim-consumer');
-            const pairRolling = getPairRollingDirectives(trade.symbol);
-            if (pairRolling?.currentFastSma && pairRolling?.currentSlowSma) {
-              const innerSma = pairRolling.exit3FastSma ?? pairRolling.currentFastSma;
-              const longerSma = pairRolling.exit3SlowSma ?? pairRolling.currentSlowSma;
-              const lambda30 = (activeStratL5 as any)?.dynamicGapLambda ?? harvestPolicy?.dynamicGapLambda ?? 0.30;
-              const lambda50 = (activeStratL5 as any)?.dynamicGapExitLambda ?? harvestPolicy?.dynamicGapExitLambda ?? 0.50;
-              gap30 = pairRolling.gap30Price ?? Number(((1 - lambda30) * innerSma + lambda30 * longerSma).toFixed(4));
-              gap50 = pairRolling.gap50Price ?? Number(((1 - lambda50) * innerSma + lambda50 * longerSma).toFixed(4));
-              trade.gap30Price = gap30;
-              trade.gap50Price = gap50;
-            }
-          } catch {}
+          // Candidate validator: must be within 8% of entry AND in profitable direction
+          const isCandidateSensible = (cand: number | undefined | null) => {
+            if (!cand || cand <= 0) return false;
+            if (Math.abs(cand - trade.entryPrice) / trade.entryPrice > 0.08) return false;
+            return isLong ? (cand > trade.entryPrice * 1.002) : (cand < trade.entryPrice * 0.998);
+          };
 
-          // Fallback to local indicators from standaloneEngine if Sim Lab pairRolling is not active
-          if (!gap30 || !gap50) {
+          // If current stored gap values are corrupted, missing, or inverted, re-calculate them
+          if (!isCandidateSensible(gap30) || !isCandidateSensible(gap50)) {
+            gap30 = undefined;
+            gap50 = undefined;
+
             try {
-              const { standaloneEngine } = require('../engine/standalone-engine');
-              const localInd = standaloneEngine.getLatestIndicators(trade.symbol);
-              if (localInd?.smaFast && localInd?.smaSlow) {
-                const innerSma = localInd.smaFast;
-                const longerSma = localInd.smaSlow;
+              const { getPairRollingDirectives } = require('../pipeline/sim-consumer');
+              const pairRolling = getPairRollingDirectives(trade.symbol);
+              if (pairRolling?.currentFastSma && pairRolling?.currentSlowSma) {
+                const innerSma = pairRolling.exit3FastSma ?? pairRolling.currentFastSma;
+                const longerSma = pairRolling.exit3SlowSma ?? pairRolling.currentSlowSma;
                 const lambda30 = (activeStratL5 as any)?.dynamicGapLambda ?? harvestPolicy?.dynamicGapLambda ?? 0.30;
                 const lambda50 = (activeStratL5 as any)?.dynamicGapExitLambda ?? harvestPolicy?.dynamicGapExitLambda ?? 0.50;
-                gap30 = Number(((1 - lambda30) * innerSma + lambda30 * longerSma).toFixed(4));
-                gap50 = Number(((1 - lambda50) * innerSma + lambda50 * longerSma).toFixed(4));
+                const cand30 = pairRolling.gap30Price ?? Number(((1 - lambda30) * innerSma + lambda30 * longerSma).toFixed(4));
+                const cand50 = pairRolling.gap50Price ?? Number(((1 - lambda50) * innerSma + lambda50 * longerSma).toFixed(4));
+                if (isCandidateSensible(cand30) && isCandidateSensible(cand50)) {
+                  gap30 = cand30;
+                  gap50 = cand50;
+                }
               }
             } catch {}
-          }
 
-          // Dynamic ATR expansion anchor if SMAs are still warming up
-          if (!gap30 || !gap50) {
-            const atrSpread = (trade.atr && trade.atr > 0) ? trade.atr : (trade.entryPrice * 0.012);
-            gap30 = isLong ? Number((trade.entryPrice + atrSpread * 1.35).toFixed(4)) : Number((trade.entryPrice - atrSpread * 1.35).toFixed(4));
-            gap50 = isLong ? Number((trade.entryPrice + atrSpread * 2.35).toFixed(4)) : Number((trade.entryPrice - atrSpread * 2.35).toFixed(4));
-          }
+            // Fallback to local indicators from standaloneEngine if Sim Lab pairRolling is not active
+            if (!gap30 || !gap50) {
+              try {
+                const { standaloneEngine } = require('../engine/standalone-engine');
+                const localInd = standaloneEngine.getLatestIndicators(trade.symbol);
+                if (localInd?.smaFast && localInd?.smaSlow) {
+                  const innerSma = localInd.smaFast;
+                  const longerSma = localInd.smaSlow;
+                  const lambda30 = (activeStratL5 as any)?.dynamicGapLambda ?? harvestPolicy?.dynamicGapLambda ?? 0.30;
+                  const lambda50 = (activeStratL5 as any)?.dynamicGapExitLambda ?? harvestPolicy?.dynamicGapExitLambda ?? 0.50;
+                  const cand30 = Number(((1 - lambda30) * innerSma + lambda30 * longerSma).toFixed(4));
+                  const cand50 = Number(((1 - lambda50) * innerSma + lambda50 * longerSma).toFixed(4));
+                  if (isCandidateSensible(cand30) && isCandidateSensible(cand50)) {
+                    gap30 = cand30;
+                    gap50 = cand50;
+                  }
+                }
+              } catch {}
+            }
 
-          if (gap30 && gap50) {
+            // Dynamic ATR expansion anchor calibrated strictly around entry price
+            if (!gap30 || !gap50) {
+              const atrSpread = (trade.atr && trade.atr > 0) ? trade.atr : (trade.entryPrice * 0.012);
+              gap30 = isLong ? Number((trade.entryPrice + atrSpread * 1.35).toFixed(4)) : Number((trade.entryPrice - atrSpread * 1.35).toFixed(4));
+              gap50 = isLong ? Number((trade.entryPrice + atrSpread * 2.35).toFixed(4)) : Number((trade.entryPrice - atrSpread * 2.35).toFixed(4));
+            }
+
             trade.gap30Price = gap30;
             trade.gap50Price = gap50;
+            tradeExecutor.saveTrades();
+          }
 
-            // Tier 1 Harvest: Price reversed to Gap level while remaining securely in profit
+          if (gap30 && gap50 && isEligibleForTakeProfit) {
+            // Tier 1 Harvest: Price reached target expansion or retraced into Gap level after peak while in profit
             const isGap30InProfit = isLong ? (gap30 > trade.entryPrice * 1.002) : (gap30 < trade.entryPrice * 0.998);
-            const isTier1Reached = isGap30InProfit && (isLong ? (currentPrice <= gap30) : (currentPrice >= gap30));
+            const isTier1Reached = isGap30InProfit && (isLong
+              ? (currentPrice >= gap30 || (trade.peakPrice > gap30 && currentPrice <= gap30))
+              : (currentPrice <= gap30 || (trade.peakPrice < gap30 && currentPrice >= gap30)));
             const isTier1OnCooldown = (Date.now() - (this.lastTier1HarvestTime.get(normSym) || 0)) < 900_000;
 
             if (isTier1Reached && hadSubstantialProfit && !trade.harvest30Done && !isTier1OnCooldown) {
               const partialRatio = (activeStratL5 as any)?.tp1CloseRatio ?? harvestPolicy?.tier1Ratio ?? 0.30;
               logger.info(
-                `🌾 [ROBUST ISLAND TIER 1 HARVEST] ${trade.symbol} mark ($${currentPrice.toFixed(4)}) reversed to Gap Level ($${gap30.toFixed(4)}) after peak $${trade.peakPrice.toFixed(4)}. Executing ${(partialRatio * 100).toFixed(0)}% partial close & locking BE+0.30%!`,
+                `🌾 [ROBUST ISLAND TIER 1 HARVEST] ${trade.symbol} mark ($${currentPrice.toFixed(4)}) reached Gap Level ($${gap30.toFixed(4)}) after peak $${trade.peakPrice.toFixed(4)}. Executing ${(partialRatio * 100).toFixed(0)}% partial close & locking BE+0.30%!`,
               );
               trade.harvest30Done = true;
               this.lastTier1HarvestTime.set(normSym, Date.now());
@@ -476,7 +497,7 @@ export class PortfolioHarvester {
 
             // Tier 2 Full Take Profit Close: Price touched Midpoint while maintaining profit
             const isGap50InProfit = isLong ? (gap50 > trade.entryPrice * 1.002) : (gap50 < trade.entryPrice * 0.998);
-            const isTier2Reached = isGap50InProfit && (isLong ? (currentPrice <= gap50) : (currentPrice >= gap50));
+            const isTier2Reached = isGap50InProfit && (isLong ? (currentPrice >= gap50) : (currentPrice <= gap50));
 
             if (isTier2Reached && trade.harvest30Done) {
               logger.info(

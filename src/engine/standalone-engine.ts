@@ -2166,13 +2166,37 @@ export class StandaloneTradingEngine {
     // Dynamic Amber Band Harvest Prices: Prioritize Sim Lab broadcast, then strategy lambda weights
     let gap30PriceVal: number | undefined = simPairDir?.gap30Price;
     let gap50PriceVal: number | undefined = simPairDir?.gap50Price;
+
+    // Validate that any candidate gap price is within realistic bounds (<= 8% from entry) and in profitable direction
+    const isCandidateSensible = (cand: number | undefined | null) => {
+      if (!cand || cand <= 0) return false;
+      if (Math.abs(cand - entry) / entry > 0.08) return false;
+      return action === 'LONG' ? (cand > entry * 1.002) : (cand < entry * 0.998);
+    };
+
+    if (gap30PriceVal && !isCandidateSensible(gap30PriceVal)) gap30PriceVal = undefined;
+    if (gap50PriceVal && !isCandidateSensible(gap50PriceVal)) gap50PriceVal = undefined;
+
     if ((!gap30PriceVal || !gap50PriceVal) && ind.smaFast && ind.smaSlow) {
       const inner = ind.smaFast;
       const longer = ind.smaSlow;
       const lambda30 = (activeStrategy.layer5 as any)?.dynamicGapLambda ?? 0.30;
       const lambda50 = (activeStrategy.layer5 as any)?.dynamicGapExitLambda ?? 0.50;
-      if (!gap30PriceVal) gap30PriceVal = Number(((1 - lambda30) * inner + lambda30 * longer).toFixed(4));
-      if (!gap50PriceVal) gap50PriceVal = Number(((1 - lambda50) * inner + lambda50 * longer).toFixed(4));
+      const cand30 = Number(((1 - lambda30) * inner + lambda30 * longer).toFixed(4));
+      const cand50 = Number(((1 - lambda50) * inner + lambda50 * longer).toFixed(4));
+      if (!gap30PriceVal && isCandidateSensible(cand30)) gap30PriceVal = cand30;
+      if (!gap50PriceVal && isCandidateSensible(cand50)) gap50PriceVal = cand50;
+    }
+
+    // Dynamic ATR expansion fallback when SMAs are missing, stale, or out of bounds
+    if (!gap30PriceVal || !gap50PriceVal) {
+      const atrSpread = (ind.atr14 && ind.atr14 > 0) ? ind.atr14 : (entry * 0.012);
+      if (!gap30PriceVal) {
+        gap30PriceVal = action === 'LONG' ? Number((entry + atrSpread * 1.35).toFixed(4)) : Number((entry - atrSpread * 1.35).toFixed(4));
+      }
+      if (!gap50PriceVal) {
+        gap50PriceVal = action === 'LONG' ? Number((entry + atrSpread * 2.35).toFixed(4)) : Number((entry - atrSpread * 2.35).toFixed(4));
+      }
     }
 
     return {
