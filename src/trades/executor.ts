@@ -403,6 +403,16 @@ export class TradeExecutor {
         const sqliteIdSet = new Set(sqliteTrades.map(s => s.id));
         // Prune any cache items that were deleted or pruned from SQLite
         this.tradesCache = this.tradesCache.filter(t => sqliteIdSet.has(t.id));
+        // Invariant: Enforce at most 1 open trade per symbol in cache to eliminate duplicates
+        const openSeen = new Set<string>();
+        this.tradesCache = this.tradesCache.filter(t => {
+          if (t.status === 'open') {
+            const sym = t.symbol.replace(/[-_/]/g, '').toUpperCase();
+            if (openSeen.has(sym)) return false;
+            openSeen.add(sym);
+          }
+          return true;
+        });
         const cacheMap = new Map(this.tradesCache.map(t => [t.id, t]));
         for (const st of sqliteTrades) {
           const grossPnl = Number(st.realized_pnl || 0);
@@ -748,8 +758,12 @@ export class TradeExecutor {
             (Date.now() - (t.closedAt || t.openedAt || 0) < 900_000)
           );
 
+          const stableOnchainId = isHumanTrade
+            ? `dex-manual-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+            : (dbBotTrade?.id || `decibel-pos-${symNorm}`);
+
           const newTrade: TradeRecord = {
-            id: isHumanTrade ? `dex-manual-${Date.now()}-${Math.random().toString(36).slice(2, 6)}` : `decibel-onchain-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            id: stableOnchainId,
             symbol: pos.symbol,
             side: isLong ? 'buy' : 'sell',
             action: isLong ? 'LONG' : 'SHORT',
@@ -794,6 +808,8 @@ export class TradeExecutor {
             estimatedLossPct: softRatchet && pos.entryPrice ? Number((Math.abs((pos.entryPrice - softRatchet) / pos.entryPrice) * 100 * (pos.leverage || 1)).toFixed(1)) : 5.3,
             estimatedWinRatePct: isHumanTrade ? 100 : 85,
           };
+          // Invariant: At most 1 open trade per symbol in memory
+          this.tradesCache = this.tradesCache.filter(t => !(t.symbol.replace(/[-_/]/g, '').toUpperCase() === symNorm && t.status === 'open'));
           this.tradesCache.push(newTrade);
           modified = true;
           logger.info(`🔄 [RECONCILE] Ingested live on-chain position: ${newTrade.symbol} ${newTrade.action} (${newTrade.sizeBase} units @ $${newTrade.entryPrice}, ${newTrade.leverage}x) [Strategy: ${newTrade.strategyName} | isManual: ${newTrade.isManual}]`);

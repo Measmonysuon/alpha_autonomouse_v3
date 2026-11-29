@@ -476,17 +476,17 @@ export class PortfolioHarvester {
           }
 
           if (gap30 && gap50 && isEligibleForTakeProfit) {
-            // Tier 1 Harvest: Price reached target expansion or retraced into Gap level after peak while in profit
+            // Tier 1 Harvest: Price must expand into profit first, then pull back to test the Gap SMA Level (Retest Harvest)
             const isGap30InProfit = isLong ? (gap30 > trade.entryPrice * 1.002) : (gap30 < trade.entryPrice * 0.998);
             const isTier1Reached = isGap30InProfit && (isLong
-              ? (currentPrice >= gap30 || (trade.peakPrice > gap30 && currentPrice <= gap30))
-              : (currentPrice <= gap30 || (trade.peakPrice < gap30 && currentPrice >= gap30)));
+              ? (trade.peakPrice > gap30 && currentPrice <= gap30)
+              : (trade.peakPrice < gap30 && currentPrice >= gap30));
             const isTier1OnCooldown = (Date.now() - (this.lastTier1HarvestTime.get(normSym) || 0)) < 900_000;
 
             if (isTier1Reached && hadSubstantialProfit && !trade.harvest30Done && !isTier1OnCooldown) {
               const partialRatio = (activeStratL5 as any)?.tp1CloseRatio ?? harvestPolicy?.tier1Ratio ?? 0.30;
               logger.info(
-                `🌾 [ROBUST ISLAND TIER 1 HARVEST] ${trade.symbol} mark ($${currentPrice.toFixed(4)}) reached Gap Level ($${gap30.toFixed(4)}) after peak $${trade.peakPrice.toFixed(4)}. Executing ${(partialRatio * 100).toFixed(0)}% partial close & locking BE+0.30%!`,
+                `🌾 [ROBUST ISLAND TIER 1 HARVEST] ${trade.symbol} mark ($${currentPrice.toFixed(4)}) pulled back to Gap Level ($${gap30.toFixed(4)}) after peak $${trade.peakPrice.toFixed(4)}. Executing ${(partialRatio * 100).toFixed(0)}% partial close & locking BE+0.30%!`,
               );
               trade.harvest30Done = true;
               this.lastTier1HarvestTime.set(normSym, Date.now());
@@ -495,13 +495,15 @@ export class PortfolioHarvester {
               });
             }
 
-            // Tier 2 Full Take Profit Close: Price touched Midpoint while maintaining profit
+            // Tier 2 Full Take Profit Close: Price pulled back to Midpoint SMA retest after Tier 1 bank
             const isGap50InProfit = isLong ? (gap50 > trade.entryPrice * 1.002) : (gap50 < trade.entryPrice * 0.998);
-            const isTier2Reached = isGap50InProfit && (isLong ? (currentPrice >= gap50) : (currentPrice <= gap50));
+            const isTier2Reached = isGap50InProfit && (isLong
+              ? (trade.peakPrice > gap50 && currentPrice <= gap50)
+              : (trade.peakPrice < gap50 && currentPrice >= gap50));
 
             if (isTier2Reached && trade.harvest30Done) {
               logger.info(
-                `🎯 [ROBUST ISLAND TIER 2 FULL CLOSE] ${trade.symbol} mark ($${currentPrice.toFixed(4)}) reached Gap Midpoint ($${gap50.toFixed(4)}) after peak $${trade.peakPrice.toFixed(4)} and cash bank. Executing 100% Full Take Profit Close!`,
+                `🎯 [ROBUST ISLAND TIER 2 FULL CLOSE] ${trade.symbol} mark ($${currentPrice.toFixed(4)}) pulled back to Gap Midpoint ($${gap50.toFixed(4)}) after peak $${trade.peakPrice.toFixed(4)} and cash bank. Executing 100% Full Take Profit Close!`,
               );
               tradeExecutor.execute50PercentTerminalClose(trade.symbol, currentPrice).catch((err: any) => {
                 logger.error(`execute50PercentTerminalClose failed: ${err.message}`);

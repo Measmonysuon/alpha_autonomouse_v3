@@ -293,7 +293,21 @@ class TradeDatabase {
           AND id NOT LIKE 'txn-%'
       `).run();
 
-      const totalPurged = zeroPnlRes.changes + dupRes.changes + remainingPhantom.changes;
+      // 4. Invariant: Decibel DEX allows strictly 1 position per symbol.
+      // Purge any duplicate open trades for the same symbol, keeping only the newest
+      const dupOpenRes = this.db.prepare(`
+        DELETE FROM trades
+        WHERE (status = 'OPEN' OR status = 'open')
+          AND id NOT IN (
+            SELECT id FROM (
+              SELECT id, MAX(opened_at) FROM trades
+              WHERE status = 'OPEN' OR status = 'open'
+              GROUP BY symbol
+            )
+          )
+      `).run();
+
+      const totalPurged = zeroPnlRes.changes + dupRes.changes + remainingPhantom.changes + dupOpenRes.changes;
       if (totalPurged > 0) {
         logger.info(`🧹 [DB CONSOLIDATION] Purged ${totalPurged} phantom/duplicate unconfirmed local trade records. Ledger consolidated with authoritative on-chain state.`);
       }
@@ -324,6 +338,17 @@ class TradeDatabase {
       const existing = this.memoryTrades.get(t.id) || {};
       this.memoryTrades.set(t.id, { ...existing, ...t, status, exit_reason: exitReason });
       return;
+    }
+
+    // Invariant: Decibel Exchange allows strictly 1 net position per symbol.
+    // If saving an OPEN position, delete any existing open duplicates for this symbol.
+    if (status === 'OPEN' || status === 'open') {
+      try {
+        this.db.prepare(`
+          DELETE FROM trades 
+          WHERE symbol = ? AND (status = 'OPEN' OR status = 'open') AND id != ?
+        `).run(t.symbol, t.id);
+      } catch {}
     }
 
     const stmt = this.db.prepare(`
