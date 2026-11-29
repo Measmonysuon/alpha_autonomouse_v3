@@ -41,6 +41,7 @@ export interface TechnicalIndicators {
   ema9Previous: number;
   ema21Previous: number;
   emaCrossover: 'BULLISH_CROSS' | 'BEARISH_CROSS' | 'BULLISH_ALIGNMENT' | 'BEARISH_ALIGNMENT' | 'NEUTRAL';
+  smaCrossover?: 'BULLISH_CROSS' | 'BEARISH_CROSS' | 'BULLISH_ALIGNMENT' | 'BEARISH_ALIGNMENT' | 'NEUTRAL';
   rsi14: number;
   stochRsi14: number;
   adx14: number;
@@ -1033,10 +1034,6 @@ export class StandaloneTradingEngine {
     const opens = klines.map((k) => k.open);
     const volumes = klines.map((k) => k.volume);
 
-    const ema9Series = calculateEMA(closes, 9);
-    const ema21Series = calculateEMA(closes, 21);
-    const ema50Series = calculateEMA(closes, 50);
-    const ema200Series = closes.length >= 200 ? calculateEMA(closes, 200) : [];
     const rsiSeries = calculateRSI(closes, 14);
     const atrSeries = calculateATR(highs, lows, closes, 14);
     const adx14 = calculateADX(highs, lows, closes, 14);
@@ -1045,89 +1042,86 @@ export class StandaloneTradingEngine {
     const len = closes.length;
     const lastIdx = len - 1;
     const prevIdx = len - 2;
-
-    const ema9 = ema9Series[lastIdx];
-    const ema21 = ema21Series[lastIdx];
-    const ema50 = ema50Series[lastIdx];
-    const ema200 = ema200Series.length > 0 ? ema200Series[lastIdx] : (ema50 * 0.98);
-    const ema9Prev = ema9Series[prevIdx];
-    const ema21Prev = ema21Series[prevIdx];
     const currentPrice = closes[lastIdx];
-
-    let emaCrossover: TechnicalIndicators['emaCrossover'] = 'NEUTRAL';
-    if (ema9Prev <= ema21Prev && ema9 > ema21) {
-      emaCrossover = 'BULLISH_CROSS';
-    } else if (ema9Prev >= ema21Prev && ema9 < ema21) {
-      emaCrossover = 'BEARISH_CROSS';
-    } else if (ema9 > ema21 && ema21 > ema50) {
-      emaCrossover = 'BULLISH_ALIGNMENT';
-    } else if (ema9 < ema21 && ema21 < ema50) {
-      emaCrossover = 'BEARISH_ALIGNMENT';
-    }
-
-    const structureTrend: TechnicalIndicators['structureTrend'] =
-      ema9 > ema21 && currentPrice > ema21 ? 'BULLISH_STRUCTURE' :
-      (ema9 < ema21 && currentPrice < ema21 ? 'BEARISH_STRUCTURE' : 'SIDEWAYS');
-
-    // 1h Macro Trend (EMA25 / EMA50 alignment on 1h)
-    let trend1h: TechnicalIndicators['trend1h'] = 'NEUTRAL';
-    if (klines1h && klines1h.length >= 20) {
-      const closes1h = klines1h.map((k) => k.close);
-      const ema25_1hSeries = calculateEMA(closes1h, 25);
-      const ema50_1hSeries = calculateEMA(closes1h, 50);
-      const last1h = closes1h[closes1h.length - 1];
-      const ema25_1h = ema25_1hSeries[ema25_1hSeries.length - 1];
-      const ema50_1h = ema50_1hSeries[ema50_1hSeries.length - 1];
-      if (last1h > ema25_1h && (ema25_1h >= ema50_1h || last1h > closes1h[closes1h.length - 2])) {
-        trend1h = 'BULLISH';
-      } else if (last1h < ema25_1h && (ema25_1h <= ema50_1h || last1h < closes1h[closes1h.length - 2])) {
-        trend1h = 'BEARISH';
-      }
-    } else {
-      trend1h = structureTrend === 'BULLISH_STRUCTURE' ? 'BULLISH' : (structureTrend === 'BEARISH_STRUCTURE' ? 'BEARISH' : 'NEUTRAL');
-    }
-
     const rsi14 = rsiSeries[lastIdx];
     const atr14 = atrSeries[lastIdx] || (highs[lastIdx] - lows[lastIdx]);
 
-    // ── Dynamic Rolling-Window Top Parameter SMA calculation ───────────────────
+    // ── Dynamic Rolling-Window Top Parameter Sovereign SMA calculation ───────────────────
     const pairProfile = getDynamicSmaPeriodsForSymbol(dynamicSmaParams?.symbol || '');
     const fastPeriod = dynamicSmaParams?.fast || pairProfile.fast;
     const slowPeriod = dynamicSmaParams?.slow || pairProfile.slow;
 
     const smaFastSeries = calculateSMA(closes, Math.min(fastPeriod, closes.length));
     const smaSlowSeries = calculateSMA(closes, Math.min(slowPeriod, closes.length));
+    const sma200Series = closes.length >= 200 ? calculateSMA(closes, 200) : [];
+
     const decimals = currentPrice < 0.1 ? 6 : currentPrice < 1.0 ? 4 : 2;
     const smaFast = Number(smaFastSeries[lastIdx].toFixed(decimals));
     const smaSlow = Number(smaSlowSeries[lastIdx].toFixed(decimals));
+    const smaFastPrev = Number(smaFastSeries[prevIdx].toFixed(decimals));
+    const smaSlowPrev = Number(smaSlowSeries[prevIdx].toFixed(decimals));
+    const sma200 = sma200Series.length > 0 ? Number(sma200Series[lastIdx].toFixed(decimals)) : (smaSlow * 0.98);
+
+    let smaCrossover: TechnicalIndicators['emaCrossover'] = 'NEUTRAL';
+    if (smaFastPrev <= smaSlowPrev && smaFast > smaSlow) {
+      smaCrossover = 'BULLISH_CROSS';
+    } else if (smaFastPrev >= smaSlowPrev && smaFast < smaSlow) {
+      smaCrossover = 'BEARISH_CROSS';
+    } else if (smaFast > smaSlow) {
+      smaCrossover = 'BULLISH_ALIGNMENT';
+    } else if (smaFast < smaSlow) {
+      smaCrossover = 'BEARISH_ALIGNMENT';
+    }
+
     const smaAlignment: TechnicalIndicators['smaAlignment'] =
       smaFast > smaSlow ? 'BULLISH' : smaFast < smaSlow ? 'BEARISH' : 'NEUTRAL';
+
+    const structureTrend: TechnicalIndicators['structureTrend'] =
+      smaFast > smaSlow && currentPrice >= smaFast ? 'BULLISH_STRUCTURE' :
+      (smaFast < smaSlow && currentPrice <= smaFast ? 'BEARISH_STRUCTURE' : 'SIDEWAYS');
+
+    // 1h Macro Trend (SMA25 / SMA50 alignment on 1h)
+    let trend1h: TechnicalIndicators['trend1h'] = 'NEUTRAL';
+    if (klines1h && klines1h.length >= 20) {
+      const closes1h = klines1h.map((k) => k.close);
+      const sma25_1hSeries = calculateSMA(closes1h, 25);
+      const sma50_1hSeries = calculateSMA(closes1h, 50);
+      const last1h = closes1h[closes1h.length - 1];
+      const sma25_1h = sma25_1hSeries[sma25_1hSeries.length - 1];
+      const sma50_1h = sma50_1hSeries[sma50_1hSeries.length - 1];
+      if (last1h > sma25_1h && (sma25_1h >= sma50_1h || last1h > closes1h[closes1h.length - 2])) {
+        trend1h = 'BULLISH';
+      } else if (last1h < sma25_1h && (sma25_1h <= sma50_1h || last1h < closes1h[closes1h.length - 2])) {
+        trend1h = 'BEARISH';
+      }
+    } else {
+      trend1h = structureTrend === 'BULLISH_STRUCTURE' ? 'BULLISH' : (structureTrend === 'BEARISH_STRUCTURE' ? 'BEARISH' : 'NEUTRAL');
+    }
+
     const confluencePassed =
       (trend1h === 'BULLISH' && smaAlignment === 'BULLISH') ||
       (trend1h === 'BEARISH' && smaAlignment === 'BEARISH');
 
     const wick = calculateWickMetrics(opens[lastIdx], highs[lastIdx], lows[lastIdx], closes[lastIdx]);
 
-    // Pullback-to-Value Envelope: distance from current price to EMA21/EMA25 and Fast SMA
-    const distToEma25Pct = Number((((currentPrice - ema21) / ema21) * 100).toFixed(2));
+    // Pullback-to-Value Envelope: distance from current price to Fast SMA
     const distToFastSmaPct = smaFast > 0 ? Number((((currentPrice - smaFast) / smaFast) * 100).toFixed(2)) : 0;
-    const isNearEma = Math.abs(distToEma25Pct) <= 0.35;
-    const isNearFastSma = Math.abs(distToFastSmaPct) <= 0.35 || (closes[lastIdx] <= smaFast && highs[lastIdx] >= smaFast);
+    const isNearFastSma = Math.abs(distToFastSmaPct) <= 0.40 || (closes[lastIdx] <= smaFast && highs[lastIdx] >= smaFast) || (closes[lastIdx] >= smaFast && lows[lastIdx] <= smaFast);
     let pullbackStatus: TechnicalIndicators['pullbackStatus'] = 'NORMAL';
     let isPullbackBounce = false;
 
-    if (isNearEma || isNearFastSma) {
+    if (isNearFastSma) {
       pullbackStatus = 'IN_PULLBACK';
-      if (structureTrend === 'BULLISH_STRUCTURE' && wick.lowerWickPct >= 20) {
+      if (structureTrend === 'BULLISH_STRUCTURE' && (wick.lowerWickPct >= 18 || closes[lastIdx] > opens[lastIdx])) {
         isPullbackBounce = true;
         pullbackStatus = 'PULLBACK_BOUNCE';
-      } else if (structureTrend === 'BEARISH_STRUCTURE' && wick.upperWickPct >= 20) {
+      } else if (structureTrend === 'BEARISH_STRUCTURE' && (wick.upperWickPct >= 18 || closes[lastIdx] < opens[lastIdx])) {
         isPullbackBounce = true;
         pullbackStatus = 'PULLBACK_BOUNCE';
       }
-    } else if (distToEma25Pct > 1.8 && distToFastSmaPct > 0.8) {
+    } else if (distToFastSmaPct > 1.8) {
       pullbackStatus = 'CHASED_BREAKOUT';
-    } else if (distToEma25Pct < -1.8 && distToFastSmaPct < -0.8) {
+    } else if (distToFastSmaPct < -1.8) {
       pullbackStatus = 'CHASED_BREAKDOWN';
     }
 
@@ -1158,13 +1152,14 @@ export class StandaloneTradingEngine {
     }
 
     return {
-      ema9,
-      ema21,
-      ema50,
-      ema200,
-      ema9Previous: ema9Prev,
-      ema21Previous: ema21Prev,
-      emaCrossover,
+      ema9: smaFast,
+      ema21: smaSlow,
+      ema50: smaSlow,
+      ema200: sma200,
+      ema9Previous: smaFastPrev,
+      ema21Previous: smaSlowPrev,
+      emaCrossover: smaCrossover,
+      smaCrossover,
       rsi14,
       stochRsi14,
       adx14,
@@ -1177,7 +1172,7 @@ export class StandaloneTradingEngine {
       isTopWickRejection: wick.isTopWickRejection,
       isBottomWickRejection: wick.isBottomWickRejection,
       isPullbackBounce,
-      distToEma25Pct,
+      distToEma25Pct: distToFastSmaPct,
       distToFastSmaPct,
       isNearFastSma,
       pullbackStatus,
@@ -1320,30 +1315,30 @@ export class StandaloneTradingEngine {
       if (activeStrategy.layer1.trendFilterEma) {
         if (ind.trend1h === 'BULLISH') {
           bullScore += 3;
-          reasons.push(`🔭 L1 1h Macro Trend: BULLISH (EMA25/50 alignment)`);
+          reasons.push(`🔭 L1 1h Macro Trend: BULLISH (1h SMA25/50 alignment)`);
         } else if (ind.trend1h === 'BEARISH') {
           bearScore += 3;
-          reasons.push(`🔭 L1 1h Macro Trend: BEARISH (EMA25/50 alignment)`);
+          reasons.push(`🔭 L1 1h Macro Trend: BEARISH (1h SMA25/50 alignment)`);
         }
       }
 
       // 15m Micro Structure
       if (ind.structureTrend === 'BULLISH_STRUCTURE') {
         bullScore += 2;
-        reasons.push(`📊 L1 15m Structure: Bullish alignment (Price > EMA9 > EMA21)`);
+        reasons.push(`📊 L1 15m Structure: Bullish alignment (Price >= Fast SMA > Slow SMA)`);
       } else if (ind.structureTrend === 'BEARISH_STRUCTURE') {
         bearScore += 2;
-        reasons.push(`📊 L1 15m Structure: Bearish alignment (Price < EMA9 < EMA21)`);
+        reasons.push(`📊 L1 15m Structure: Bearish alignment (Price <= Fast SMA < Slow SMA)`);
       }
 
       // Pullback Envelope
-      if (activeStrategy.layer1.pullbackEmaEnvelope && ind.isPullbackBounce) {
+      if (activeStrategy.layer1.pullbackEmaEnvelope && (ind.isPullbackBounce || ind.isNearFastSma)) {
         if (ind.structureTrend === 'BULLISH_STRUCTURE') {
           bullScore += 2;
-          reasons.push(`🎯 L1 Pullback: Dynamic EMA support bounce confirmed`);
+          reasons.push(`🎯 L1 Pullback: Dynamic Fast SMA support bounce confirmed`);
         } else if (ind.structureTrend === 'BEARISH_STRUCTURE') {
           bearScore += 2;
-          reasons.push(`🎯 L1 Pullback: Dynamic EMA resistance rejection confirmed`);
+          reasons.push(`🎯 L1 Pullback: Dynamic Fast SMA resistance rejection confirmed`);
         }
       }
 
@@ -1510,6 +1505,11 @@ export class StandaloneTradingEngine {
       (action === 'SHORT' && hasConfirmedBslSweep)
     );
 
+    const isSmaRetestEntry = Boolean(
+      (ind.isNearFastSma || ind.isPullbackBounce) &&
+      ((action === 'LONG' && ind.smaAlignment === 'BULLISH') || (action === 'SHORT' && ind.smaAlignment === 'BEARISH'))
+    );
+
     // Dynamic Top 1 Rolling-Window SMA Confluence Veto
     // The SMA periods are derived dynamically from the rolling-window parameter surface scan per pair.
     if (ind.smaAlignment && ind.smaAlignment !== 'NEUTRAL') {
@@ -1592,36 +1592,36 @@ export class StandaloneTradingEngine {
         if (entry - sniperSl >= slDist * 0.3 && entry - sniperSl <= slDist * 1.8) {
           sl = sniperSl;
           slDist = entry - sl;
-          reasons.push(`🎯 Sniper SL placed tight below EMA21/pullback wick ($${sl.toFixed(4)})`);
+          reasons.push(`🎯 Sniper SL placed tight below Fast SMA/pullback wick ($${sl.toFixed(4)})`);
         }
       }
     } else if (action === 'SHORT') {
-      if (ind.isPullbackBounce && ind.ema21 > 0 && ind.ema21 > entry) {
-        const sniperSl = Math.max(ind.ema21 * 1.003, ind.swingHigh > 0 ? ind.swingHigh * 1.002 : ind.ema21 * 1.003);
+      if ((ind.isPullbackBounce || ind.isNearFastSma) && ind.smaFast && ind.smaFast > 0 && ind.smaFast > entry) {
+        const sniperSl = Math.max(ind.smaFast * 1.003, ind.swingHigh > 0 ? ind.swingHigh * 1.002 : ind.smaFast * 1.003);
         if (sniperSl - entry >= slDist * 0.3 && sniperSl - entry <= slDist * 1.8) {
           sl = sniperSl;
           slDist = sniperSl - entry;
-          reasons.push(`🎯 Sniper SL placed tight above EMA21/rejection wick ($${sl.toFixed(4)})`);
+          reasons.push(`🎯 Sniper SL placed tight above Fast SMA/rejection wick ($${sl.toFixed(4)})`);
         }
       }
     }
 
-    // 200 EMA Liquidity Magnet Clearance
+    // 200 SMA Liquidity Magnet Clearance
     if (ind.ema200 && ind.ema200 > 0) {
-      const ema200 = ind.ema200;
-      if (action === 'SHORT' && ema200 > entry) {
-        const distFromEma200 = (sl - ema200) / ema200;
-        if (distFromEma200 >= -0.0025 && distFromEma200 <= 0.0025) {
-          sl = ema200 * 1.0035 + (atr * 0.5);
+      const sma200 = ind.ema200;
+      if (action === 'SHORT' && sma200 > entry) {
+        const distFromSma200 = (sl - sma200) / sma200;
+        if (distFromSma200 >= -0.0025 && distFromSma200 <= 0.0025) {
+          sl = sma200 * 1.0035 + (atr * 0.5);
           slDist = sl - entry;
-          reasons.push(`🧲 LIQUIDITY CLEARANCE: SL pushed above 15m 200 EMA ($${ema200.toFixed(4)})`);
+          reasons.push(`🧲 LIQUIDITY CLEARANCE: SL pushed above 15m 200 SMA ($${sma200.toFixed(4)})`);
         }
-      } else if (action === 'LONG' && ema200 < entry) {
-        const distFromEma200 = (ema200 - sl) / ema200;
-        if (distFromEma200 >= -0.0025 && distFromEma200 <= 0.0025) {
-          sl = ema200 * 0.9965 - (atr * 0.5);
+      } else if (action === 'LONG' && sma200 < entry) {
+        const distFromSma200 = (sma200 - sl) / sma200;
+        if (distFromSma200 >= -0.0025 && distFromSma200 <= 0.0025) {
+          sl = sma200 * 0.9965 - (atr * 0.5);
           slDist = entry - sl;
-          reasons.push(`🧲 LIQUIDITY CLEARANCE: SL pushed below 15m 200 EMA ($${ema200.toFixed(4)})`);
+          reasons.push(`🧲 LIQUIDITY CLEARANCE: SL pushed below 15m 200 SMA ($${sma200.toFixed(4)})`);
         }
       }
     }
@@ -1847,6 +1847,9 @@ export class StandaloneTradingEngine {
           technicalScore = Math.max(technicalScore, 70);
           reasons.push(`🚀 AI REBOUND CONVICTION: Sim Lab verified ${ro.summary}`);
         }
+      } else if (isSmaRetestEntry) {
+        technicalScore = Math.max(technicalScore, 70);
+        reasons.push(`🏆 ROBUST ISLAND SMA RETEST: High-conviction Fast SMA(${ind.fastSmaPeriod}) pullback retest confirmed (70% gate floor)`);
       } else if (isSweepOrReboundEntry) {
         technicalScore = Math.max(technicalScore, 70);
         reasons.push(`🎯 LIQUIDITY SWEEP CONVICTION: High-conviction ${action === 'LONG' ? 'SSL' : 'BSL'} sweep confirmed with reversal absorption (70% gate floor)`);
@@ -2241,17 +2244,21 @@ export class StandaloneTradingEngine {
       exit50CloseEnabled: Boolean(activeStrategy.layer5?.exit50CloseEnabled),
       gap30Price: gap30PriceVal,
       gap50Price: gap50PriceVal,
-      strategyName: simPairDir?.reboundOpportunity?.isReboundActive
-        ? (simPairDir.reboundOpportunity.reboundSide === 'LONG' ? 'AI Institutional V-Rebound' : 'AI Blow-Off Top Reversal')
-        : (isSweepOrReboundEntry
-          ? (action === 'LONG' ? 'Liquidity Sweep V-Bounce' : 'Liquidity Sweep Blow-Off Reversal')
-          : (isCustomPair ? `${activeStrategy.name} (${symbol})` : activeStrategy.name)),
-      strategyTags: [
-        ...(simPairDir?.reboundOpportunity?.isReboundActive
-          ? ['AI-Brain', 'Rebound', simPairDir.reboundOpportunity.sweepType || 'Reversal']
+      strategyName: isSmaRetestEntry
+        ? `Robust Island SMA Retest & 30% Dynamic Harvest Champion V3${isCustomPair ? ` (${symbol})` : ''}`
+        : (simPairDir?.reboundOpportunity?.isReboundActive
+          ? (simPairDir.reboundOpportunity.reboundSide === 'LONG' ? 'AI Institutional V-Rebound' : 'AI Blow-Off Top Reversal')
           : (isSweepOrReboundEntry
-            ? ['Liquidity-Sweep', 'V-Bounce', activeStrategy.id]
-            : [activeStrategy.id])),
+            ? (action === 'LONG' ? 'Liquidity Sweep V-Bounce' : 'Liquidity Sweep Blow-Off Reversal')
+            : (isCustomPair ? `${activeStrategy.name} (${symbol})` : activeStrategy.name))),
+      strategyTags: [
+        ...(isSmaRetestEntry
+          ? ['SMA-Retest', 'Champion-V3', activeStrategy.id]
+          : (simPairDir?.reboundOpportunity?.isReboundActive
+            ? ['AI-Brain', 'Rebound', simPairDir.reboundOpportunity.sweepType || 'Reversal']
+            : (isSweepOrReboundEntry
+              ? ['Liquidity-Sweep', 'V-Bounce', activeStrategy.id]
+              : [activeStrategy.id]))),
         ...(isCustomPair ? ['pair-override'] : [])
       ],
       entryRationale: reasons.slice(0, 3).join(' · '),

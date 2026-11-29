@@ -459,14 +459,15 @@ async function runTradingCycle(): Promise<void> {
           if (!signal.triggered || (signal.action !== 'LONG' && signal.action !== 'SHORT')) {
             logger.debug(
               `[${symbol}] No signal. RSI: ${signal.indicators.rsi14.toFixed(1)}, ` +
-              `EMA9/21: ${signal.indicators.ema9.toFixed(2)}/${signal.indicators.ema21.toFixed(2)}`,
+              `SMA(${signal.indicators.fastSmaPeriod}/${signal.indicators.slowSmaPeriod}): ${signal.indicators.smaFast}/${signal.indicators.smaSlow}`,
             );
             return;
           }
 
           logger.info(
             `🎯 [SETUP DETECTED] ${symbol} ${signal.action} Triggered! ` +
-            `EMA Crossover: ${signal.indicators.emaCrossover} | RSI: ${signal.indicators.rsi14.toFixed(1)} | ` +
+            `SMA Alignment: ${signal.indicators.smaAlignment || 'NEUTRAL'} | SMA Cross: ${signal.indicators.smaCrossover || signal.indicators.emaCrossover} | ` +
+            `Fast SMA: ${signal.indicators.smaFast} | RSI: ${signal.indicators.rsi14.toFixed(1)} | ` +
             `UpperWick: ${signal.indicators.upperWickPct.toFixed(1)}% | LowerWick: ${signal.indicators.lowerWickPct.toFixed(1)}%`,
           );
 

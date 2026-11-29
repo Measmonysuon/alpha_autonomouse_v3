@@ -1543,9 +1543,8 @@ When the user asks questions about the market, specific tokens (like SUI or BTC)
       : (signal.noFixedTp ? 'Dynamic Gap Harvest (30% partial + 50% midpoint exit)' : 'N/A');
     const rr = signal.riskRewardRatio != null && signal.riskRewardRatio > 0 ? `${signal.riskRewardRatio}R` : '1.80R';
     const ind = signal.indicators || ({} as any);
-    const ema9 = ind.ema9 != null ? ind.ema9.toFixed(4) : 'N/A';
-    const ema21 = ind.ema21 != null ? ind.ema21.toFixed(4) : 'N/A';
-    const ema50 = ind.ema50 != null ? ind.ema50.toFixed(4) : 'N/A';
+    const fastSma = ind.smaFast != null ? ind.smaFast : (ind.ema9 != null ? ind.ema9.toFixed(4) : 'N/A');
+    const slowSma = ind.smaSlow != null ? ind.smaSlow : (ind.ema21 != null ? ind.ema21.toFixed(4) : 'N/A');
     const rsi = ind.rsi14 != null ? ind.rsi14.toFixed(2) : 'N/A';
     const atr = ind.atr14 != null ? ind.atr14.toFixed(4) : 'N/A';
     const upWick = ind.upperWickPct != null ? `${ind.upperWickPct.toFixed(1)}%` : '0%';
@@ -1582,10 +1581,9 @@ Current Price: $${signal.entryPrice}
 Suggested SL: ${sl}
 Suggested TP: ${tp}
 Risk/Reward: ${rr}
-EMA 9: ${ema9}
-EMA 21: ${ema21}
-EMA 50: ${ema50}
-EMA Crossover: ${ind.emaCrossover || 'NONE'}
+Fast SMA (${ind.fastSmaPeriod || 12}): ${fastSma}
+Slow SMA (${ind.slowSmaPeriod || 48}): ${slowSma}
+SMA Alignment: ${ind.smaAlignment || ind.emaCrossover || 'NONE'}
 RSI(14): ${rsi}
 ATR(14): ${atr}
 Upper Rejection Wick: ${upWick}
