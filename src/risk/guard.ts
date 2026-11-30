@@ -529,7 +529,8 @@ export class RiskGuard {
       return this.reject(reason, directives, accountEquity, availableMargin);
     }
 
-    const maxDirMargin = Math.max(50.0, Math.min((accountEquity > 0 ? accountEquity : 100.0) * 0.60, 100.0));
+    const userConfiguredMaxPos = Number((config as any).MAX_POSITION_USD) || 80.0;
+    const maxDirMargin = Math.max(userConfiguredMaxPos, Math.min(accountEquity > 0 ? accountEquity : 100.0, 100.0));
     if (sameDirMargin >= maxDirMargin) {
       const reason = `🛑 Directional Margin Ceiling Reached: Total ${action} margin deployed is $${sameDirMargin.toFixed(2)} (>= $${maxDirMargin.toFixed(2)} limit). New ${action} blocked to prevent correlated beta cascade.`;
       logger.warn(`[Risk Guard] ${signal.symbol} — ${reason}`);
@@ -565,10 +566,14 @@ export class RiskGuard {
     }
 
     const remainingBudget = Math.max(0, maxBudget - currentAllocatedUsd);
-    const clientMaxPos = Number((config as any).MAX_POSITION_USD) || Math.min(30, maxBudget * 0.30);
+    const clientMaxPos = Number((config as any).MAX_POSITION_USD) > 0
+      ? Number((config as any).MAX_POSITION_USD)
+      : remainingBudget;
     const simLabMaxPos = activeDirectives?.portfolioLimits?.maxPositionUsd || activeDirectives?.pairDirectives?.[signal.symbol]?.maxPositionUsd;
-    const effectiveMaxPosCeiling = typeof simLabMaxPos === 'number' ? Math.min(clientMaxPos, simLabMaxPos) : clientMaxPos;
-    const userMaxPosUsd = Math.min(effectiveMaxPosCeiling, maxBudget * 0.35, remainingBudget);
+    const effectiveMaxPosCeiling = (typeof simLabMaxPos === 'number' && simLabMaxPos > 0)
+      ? Math.min(clientMaxPos, simLabMaxPos)
+      : clientMaxPos;
+    const userMaxPosUsd = Math.min(effectiveMaxPosCeiling, remainingBudget);
 
     const normSym = signal.symbol.toUpperCase().replace('-', '/');
     const pairDir = activeDirectives?.pairDirectives?.[normSym] || activeDirectives?.pairDirectives?.[signal.symbol];
@@ -587,19 +592,20 @@ export class RiskGuard {
 
     const isReversalLoop = signal.strategyName === 'Robust Island SMA Reversal Loop';
     
-    // Dynamic minimum margin based on available budget (max 25% of budget, floor $15-$20)
+    // Dynamic minimum margin based on user settings and remaining budget
     const configuredMinMargin = Number((config as any).MIN_POSITION_USD);
-    const maxAllowedMinMargin = Math.max(15.0, Number((maxBudget * 0.25).toFixed(2)));
-    const autoBudgetMinMargin = Math.max(15.0, Math.min(maxAllowedMinMargin, Number((maxBudget * 0.20).toFixed(2))));
     const minMarginFloor = (configuredMinMargin > 0)
-      ? Math.min(configuredMinMargin, maxAllowedMinMargin)
-      : autoBudgetMinMargin;
+      ? Math.min(configuredMinMargin, remainingBudget)
+      : Math.max(15.0, Math.min(remainingBudget, Number((maxBudget * 0.20).toFixed(2))));
 
-    const clientMinPosUsd = isReversalLoop ? ((signal as any).customMarginUsd || minMarginFloor) : Math.max(minMarginFloor, Math.min(configuredMinMargin || autoBudgetMinMargin, maxAllowedMinMargin));
+    const clientMinPosUsd = isReversalLoop
+      ? ((signal as any).customMarginUsd || minMarginFloor)
+      : (configuredMinMargin > 0 ? Math.min(configuredMinMargin, remainingBudget) : minMarginFloor);
+
     let stratMinMargin = isReversalLoop
       ? ((signal as any).customMarginUsd || minMarginFloor)
       : Math.min(
-          maxAllowedMinMargin,
+          userMaxPosUsd,
           Math.max(
             minMarginFloor,
             clientMinPosUsd,
@@ -617,7 +623,7 @@ export class RiskGuard {
       const pairAllocPct = (typeof pairDir?.tierAllocPct === 'number')
         ? pairDir.tierAllocPct
         : (typeof (activeDirectives?.strategy?.maxAllocPct) === 'number' ? activeDirectives.strategy.maxAllocPct : config.MAX_ALLOC_PCT);
-      const effectiveAllocPct = Math.min(pairAllocPct, config.MAX_ALLOC_PCT || 30, 30);
+      const effectiveAllocPct = Math.min(pairAllocPct, config.MAX_ALLOC_PCT || 100);
 
       const baseTargetAlloc = Math.min(
         remainingBudget,
@@ -630,8 +636,8 @@ export class RiskGuard {
       const confScore = signal.confidence || 75;
       const baseGate = activeDirectives?.strategy?.layer5?.minConfidenceGate || 70;
       const confFactor = Math.min(1.0, Math.max(0.0, (confScore - baseGate) / Math.max(10, 100 - baseGate)));
-      const maxConfluenceAlloc = Math.min(remainingBudget, userMaxPosUsd, Math.max(stratMinMargin * 1.5, maxBudget * 0.30));
-      const confluenceScaledAlloc = stratMinMargin + (confFactor * (maxConfluenceAlloc - stratMinMargin));
+      const maxConfluenceAlloc = Math.min(remainingBudget, userMaxPosUsd);
+      const confluenceScaledAlloc = stratMinMargin + (confFactor * Math.max(0, maxConfluenceAlloc - stratMinMargin));
       targetAllocUsd = Math.max(targetAllocUsd, Number(confluenceScaledAlloc.toFixed(2)));
 
       // Kronos Confidence-Calibrated Sizing Multiplier (0.3x for chop up to 1.0x for high conviction)
@@ -672,21 +678,32 @@ export class RiskGuard {
       return this.reject(reason, directives, accountEquity, availableMargin);
     }
 
-    // Adaptive Leverage Sovereign [Min 10x, Max 15x] Clamp:
+    // Adaptive Leverage Sovereign Clamp:
     // Client enforces sovereign minLeverage (default 10x) and maxLeverage (default 15x)
-    // Strictly respects exchange maximum leverage caps
+    // User configuration is authoritative floor: external directives cannot lower leverage below effectiveMinLev
+    // (bounded only by exchange maximum leverage)
     const marketAuth = AUTHORITATIVE_DECIBEL_MARKETS[normSym];
     const exchangeMaxLev = marketAuth?.maxLeverage || 20;
 
-    const clientMinLev = typeof (config as any).MIN_LEVERAGE === 'number' ? (config as any).MIN_LEVERAGE : 5;
-    const clientMaxLev = Math.min(typeof (config as any).MAX_LEVERAGE === 'number' ? (config as any).MAX_LEVERAGE : 10, exchangeMaxLev);
+    const clientMinLev = typeof (config as any).MIN_LEVERAGE === 'number' && (config as any).MIN_LEVERAGE > 0
+      ? (config as any).MIN_LEVERAGE
+      : 10;
+    const clientMaxLev = Math.max(
+      clientMinLev,
+      typeof (config as any).MAX_LEVERAGE === 'number' && (config as any).MAX_LEVERAGE > 0
+        ? (config as any).MAX_LEVERAGE
+        : 15
+    );
 
-    const simLabSuggestedLev = pairDir?.confidenceSizing?.recommendedLeverage || pairDir?.maxLeverage || signal.suggestedLeverage || activeDirectives?.strategy?.leverage || clientMinLev;
-    const candidateLev = Math.max(clientMinLev, Math.min(simLabSuggestedLev, clientMaxLev));
+    const effectiveMinLev = Math.min(clientMinLev, exchangeMaxLev);
+    const effectiveMaxLev = Math.min(clientMaxLev, exchangeMaxLev);
+
+    const simLabSuggestedLev = pairDir?.confidenceSizing?.recommendedLeverage || pairDir?.maxLeverage || signal.suggestedLeverage || activeDirectives?.strategy?.leverage || effectiveMinLev;
+    const candidateLev = Math.max(effectiveMinLev, Math.min(simLabSuggestedLev, effectiveMaxLev));
     let leverage = Math.min(candidateLev, exchangeMaxLev);
-    // Strict safety ceiling: Do NOT allow clientMinLev to elevate past explicit pair max leverage cap
+    // External pair directives cannot suppress leverage below effectiveMinLev!
     if (pairDir?.maxLeverage && pairDir.maxLeverage > 0) {
-      leverage = Math.min(leverage, pairDir.maxLeverage);
+      leverage = Math.max(effectiveMinLev, Math.min(leverage, Math.min(pairDir.maxLeverage, exchangeMaxLev)));
     }
 
     // ── Risk-Parity Hard Cap: Maximum Dollar Loss at Stop Loss (UNCONDITIONAL) ──
@@ -698,10 +715,10 @@ export class RiskGuard {
     const bufferedSlDistPct = rawSlDistPct + 0.0030; // 30 bps slippage & taker fee buffer
 
     // Client Settings Page Sovereignty:
-    // Respects user's configured MAX_RISK_PER_TRADE_PCT and BUDGET_USD / accountEquity
+    // Respects user's configured MAX_RISK_PER_TRADE_PCT (up to 50%) and BUDGET_USD / accountEquity
     const userRiskPct = (typeof config.MAX_RISK_PER_TRADE_PCT === 'number' && config.MAX_RISK_PER_TRADE_PCT > 0)
-      ? Math.min(Math.max(config.MAX_RISK_PER_TRADE_PCT, 0.5), 5.0)
-      : 2.0;
+      ? Math.min(Math.max(config.MAX_RISK_PER_TRADE_PCT, 0.5), 50.0)
+      : 30.0;
 
     const effectiveCapitalBase = accountEquity > 0
       ? (config.BUDGET_USD > 0 ? Math.min(config.BUDGET_USD, accountEquity) : accountEquity)
@@ -717,17 +734,17 @@ export class RiskGuard {
     if (bufferedSlDistPct > 0 && leverage > 0) {
       const projectedLossAtMinMargin = stratMinMargin * bufferedSlDistPct * leverage;
       
-      // ALLOWANCE FOR ROUND-LOT MINIMUM: Allow stratMinMargin ($35) if projected loss is within
-      // user risk ceiling with a 1.25x round-lot tolerance (or baseline floor $4.50)
-      const maxPermissibleLoss = Math.max(userAuthorizedLossCeiling * 1.25, 4.50);
+      // ALLOWANCE FOR ROUND-LOT MINIMUM: Allow stratMinMargin if projected loss is within
+      // user risk ceiling with a 1.25x round-lot tolerance (or baseline floor $10.00)
+      const maxPermissibleLoss = Math.max(userAuthorizedLossCeiling * 1.25, 10.00);
 
       // Dynamic Risk-Parity Adaptation:
       // If stratMinMargin at target leverage risks more than maxPermissibleLoss,
-      // dynamically scale down stratMinMargin to maxSafeMarginForRisk (down to Decibel floor $25.00)
+      // dynamically scale down stratMinMargin to maxSafeMarginForRisk (down to floor)
       // so the trade CAN be taken safely within the risk ceiling rather than staying silent!
       if (projectedLossAtMinMargin > maxPermissibleLoss) {
         const maxSafeMarginForRisk = Math.floor((maxPermissibleLoss / (bufferedSlDistPct * leverage)) * 100) / 100;
-        const decibelAbsoluteFloor = 25.0; // Decibel contract round-lot margin floor
+        const decibelAbsoluteFloor = Math.min(25.0, stratMinMargin);
 
         if (maxSafeMarginForRisk >= decibelAbsoluteFloor) {
           logger.info(
