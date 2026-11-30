@@ -282,8 +282,13 @@ if (savedSettings.telegram?.chatId) rawConfig.TELEGRAM_CHAT_ID = savedSettings.t
 if (savedSettings.telegramBotToken && !savedSettings.telegramBotToken.includes('••••')) rawConfig.TELEGRAM_BOT_TOKEN = savedSettings.telegramBotToken;
 if (savedSettings.telegramChatId) rawConfig.TELEGRAM_CHAT_ID = savedSettings.telegramChatId;
 
+const envBudget = process.env.BUDGET_USD ? Number(process.env.BUDGET_USD) : undefined;
 const savedBudget = savedSettings.trading?.budgetUsd ?? savedSettings.budgetUsd;
-if (savedBudget !== undefined) rawConfig.BUDGET_USD = Number(savedBudget);
+if (envBudget !== undefined && !isNaN(envBudget) && envBudget > 0) {
+  rawConfig.BUDGET_USD = envBudget;
+} else if (savedBudget !== undefined) {
+  rawConfig.BUDGET_USD = Number(savedBudget);
+}
 const savedMaxPos = savedSettings.trading?.maxPositionUsd ?? savedSettings.maxPositionUsd;
 if (savedMaxPos !== undefined) rawConfig.MAX_POSITION_USD = Number(savedMaxPos);
 const savedMinPos = savedSettings.trading?.minPositionUsd ?? savedSettings.minPositionUsd;
@@ -321,6 +326,9 @@ if (savedSettings.trading) {
   if (savedSettings.trading.defaultStopLossPct !== undefined) (rawConfig as any).DEFAULT_STOP_LOSS_PCT = Number(savedSettings.trading.defaultStopLossPct);
   if (savedSettings.trading.defaultTakeProfitPct !== undefined) (rawConfig as any).DEFAULT_TAKE_PROFIT_PCT = Number(savedSettings.trading.defaultTakeProfitPct);
   if (savedSettings.trading.slippageTolerancePct !== undefined) (rawConfig as any).SLIPPAGE_TOLERANCE_PCT = Number(savedSettings.trading.slippageTolerancePct);
+}
+if (envBudget !== undefined && !isNaN(envBudget) && envBudget > 0) {
+  rawConfig.BUDGET_USD = envBudget;
 }
 if (savedSettings.simlab?.key) {
   rawConfig.SIMLAB_KEY = savedSettings.simlab.key;

@@ -501,7 +501,7 @@ export class RiskGuard {
     } catch {}
     const activeDirectives: any = directives || simLabBundle;
 
-    const clientMaxOpen = (config as any).MAX_OPEN_POSITIONS ?? 2;
+    const clientMaxOpen = Number((config as any).MAX_OPEN_POSITIONS) || 2;
     const simLabMaxOpen = activeDirectives?.portfolioLimits?.maxConcurrentPositions;
     const maxOpenPositions = typeof simLabMaxOpen === 'number' ? Math.min(clientMaxOpen, simLabMaxOpen) : clientMaxOpen;
     if (openPositionsCount >= maxOpenPositions) {
@@ -565,10 +565,10 @@ export class RiskGuard {
     }
 
     const remainingBudget = Math.max(0, maxBudget - currentAllocatedUsd);
-    const clientMaxPos = (config as any).MAX_POSITION_USD || 60;
+    const clientMaxPos = Number((config as any).MAX_POSITION_USD) || Math.min(30, maxBudget * 0.30);
     const simLabMaxPos = activeDirectives?.portfolioLimits?.maxPositionUsd || activeDirectives?.pairDirectives?.[signal.symbol]?.maxPositionUsd;
     const effectiveMaxPosCeiling = typeof simLabMaxPos === 'number' ? Math.min(clientMaxPos, simLabMaxPos) : clientMaxPos;
-    const userMaxPosUsd = Math.min(effectiveMaxPosCeiling, maxBudget);
+    const userMaxPosUsd = Math.min(effectiveMaxPosCeiling, maxBudget * 0.35, remainingBudget);
 
     const normSym = signal.symbol.toUpperCase().replace('-', '/');
     const pairDir = activeDirectives?.pairDirectives?.[normSym] || activeDirectives?.pairDirectives?.[signal.symbol];
@@ -587,20 +587,26 @@ export class RiskGuard {
 
     const isReversalLoop = signal.strategyName === 'Robust Island SMA Reversal Loop';
     
-    // Auto-calculate dynamic minimum margin based on available budget if user did not set it:
+    // Dynamic minimum margin based on available budget (max 25% of budget, floor $15-$20)
     const configuredMinMargin = Number((config as any).MIN_POSITION_USD);
-    const autoBudgetMinMargin = Math.max(25.0, Math.min(35.0, Number((maxBudget * 0.15).toFixed(2))));
-    const minMarginFloor = (configuredMinMargin > 0) ? configuredMinMargin : autoBudgetMinMargin;
+    const maxAllowedMinMargin = Math.max(15.0, Number((maxBudget * 0.25).toFixed(2)));
+    const autoBudgetMinMargin = Math.max(15.0, Math.min(maxAllowedMinMargin, Number((maxBudget * 0.20).toFixed(2))));
+    const minMarginFloor = (configuredMinMargin > 0)
+      ? Math.min(configuredMinMargin, maxAllowedMinMargin)
+      : autoBudgetMinMargin;
 
-    const clientMinPosUsd = isReversalLoop ? ((signal as any).customMarginUsd || minMarginFloor) : Math.max(minMarginFloor, configuredMinMargin || autoBudgetMinMargin);
+    const clientMinPosUsd = isReversalLoop ? ((signal as any).customMarginUsd || minMarginFloor) : Math.max(minMarginFloor, Math.min(configuredMinMargin || autoBudgetMinMargin, maxAllowedMinMargin));
     let stratMinMargin = isReversalLoop
       ? ((signal as any).customMarginUsd || minMarginFloor)
-      : Math.max(
-          minMarginFloor,
-          clientMinPosUsd,
-          activeDirectives?.strategy?.layer5?.minMarginUsd ??
-          (activeDirectives?.strategy as any)?.minMarginUsd ??
-          minMarginFloor,
+      : Math.min(
+          maxAllowedMinMargin,
+          Math.max(
+            minMarginFloor,
+            clientMinPosUsd,
+            activeDirectives?.strategy?.layer5?.minMarginUsd ??
+            (activeDirectives?.strategy as any)?.minMarginUsd ??
+            minMarginFloor,
+          )
         );
 
     let targetAllocUsd: number;
@@ -611,7 +617,7 @@ export class RiskGuard {
       const pairAllocPct = (typeof pairDir?.tierAllocPct === 'number')
         ? pairDir.tierAllocPct
         : (typeof (activeDirectives?.strategy?.maxAllocPct) === 'number' ? activeDirectives.strategy.maxAllocPct : config.MAX_ALLOC_PCT);
-      const effectiveAllocPct = Math.min(pairAllocPct, config.MAX_ALLOC_PCT);
+      const effectiveAllocPct = Math.min(pairAllocPct, config.MAX_ALLOC_PCT || 30, 30);
 
       const baseTargetAlloc = Math.min(
         remainingBudget,
@@ -621,12 +627,10 @@ export class RiskGuard {
       targetAllocUsd = Number((baseTargetAlloc * macroMultiplier).toFixed(2));
 
       // Dynamic Confluence Score Sizing Scale:
-      // Minimum floor at base confidence (70-75%) = $80.00
-      // Scales up to $160 - $200+ as confluence score reaches 85-95%+
       const confScore = signal.confidence || 75;
       const baseGate = activeDirectives?.strategy?.layer5?.minConfidenceGate || 70;
       const confFactor = Math.min(1.0, Math.max(0.0, (confScore - baseGate) / Math.max(10, 100 - baseGate)));
-      const maxConfluenceAlloc = Math.min(remainingBudget, userMaxPosUsd, Math.max(stratMinMargin * 2.25, 180.0));
+      const maxConfluenceAlloc = Math.min(remainingBudget, userMaxPosUsd, Math.max(stratMinMargin * 1.5, maxBudget * 0.30));
       const confluenceScaledAlloc = stratMinMargin + (confFactor * (maxConfluenceAlloc - stratMinMargin));
       targetAllocUsd = Math.max(targetAllocUsd, Number(confluenceScaledAlloc.toFixed(2)));
 
@@ -674,8 +678,8 @@ export class RiskGuard {
     const marketAuth = AUTHORITATIVE_DECIBEL_MARKETS[normSym];
     const exchangeMaxLev = marketAuth?.maxLeverage || 20;
 
-    const clientMinLev = (config as any).MIN_LEVERAGE || 10;
-    const clientMaxLev = Math.min((config as any).MAX_LEVERAGE || 15, exchangeMaxLev);
+    const clientMinLev = typeof (config as any).MIN_LEVERAGE === 'number' ? (config as any).MIN_LEVERAGE : 5;
+    const clientMaxLev = Math.min(typeof (config as any).MAX_LEVERAGE === 'number' ? (config as any).MAX_LEVERAGE : 10, exchangeMaxLev);
 
     const simLabSuggestedLev = pairDir?.confidenceSizing?.recommendedLeverage || pairDir?.maxLeverage || signal.suggestedLeverage || activeDirectives?.strategy?.leverage || clientMinLev;
     const candidateLev = Math.max(clientMinLev, Math.min(simLabSuggestedLev, clientMaxLev));

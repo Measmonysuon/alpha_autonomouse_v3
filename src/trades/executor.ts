@@ -149,6 +149,7 @@ export class TradeExecutor {
   private missingOnChainCount: Map<string, number> = new Map();
   private missingFirstSeenAt: Map<string, number> = new Map();
   private inFlightSymbols: Set<string> = new Set();
+  private collateralCooldowns: Map<string, number> = new Map();
   private configuredLeverages: Map<string, number> = new Map();
   private autoArmCooldownMap: Map<string, number> = new Map();
 
@@ -166,12 +167,22 @@ export class TradeExecutor {
     }
   }
 
+  public setCollateralCooldown(symbol: string, durationMs = 600000): void {
+    const key = symbol.replace('-', '/').toUpperCase();
+    this.collateralCooldowns.set(key, Date.now() + durationMs);
+  }
+
   public clearExecutionInFlight(symbol: string): void {
     this.inFlightSymbols.delete(symbol.replace('-', '/').toUpperCase());
   }
 
   public isExecutionInFlight(symbol: string): boolean {
-    return this.inFlightSymbols.has(symbol.replace('-', '/').toUpperCase());
+    const key = symbol.replace('-', '/').toUpperCase();
+    const cooldownExp = this.collateralCooldowns.get(key) || 0;
+    if (Date.now() < cooldownExp) {
+      return true;
+    }
+    return this.inFlightSymbols.has(key);
   }
 
   /**
@@ -1258,7 +1269,7 @@ export class TradeExecutor {
 
     // Check if duplicate open trade exists for symbol or execution is already in flight
     const openTrades = this.getOpenTrades();
-    const maxOpenPositions = (config as any).MAX_OPEN_POSITIONS || 3;
+    const maxOpenPositions = Number((config as any).MAX_OPEN_POSITIONS) || 2;
     if (openTrades.length >= maxOpenPositions) {
       const reason = `🛑 Max Concurrent Positions Reached: Active open positions (${openTrades.length}) >= configured limit (${maxOpenPositions}). Order rejected.`;
       logger.warn(`[Risk Guard] ${signal.symbol} — ${reason}`);
@@ -1272,6 +1283,7 @@ export class TradeExecutor {
 
     // Real-time on-chain position & resting order checks: guarantee we don't open duplicate or stack orders
     let liveOnChainPositions: any[] = [];
+    let liveOrders: any[] = [];
     if (!config.PAPER_TRADING && this.aptosAccount) {
       try {
         let isVerified = false;
@@ -1293,6 +1305,12 @@ export class TradeExecutor {
           liveOnChainPositions = (await Promise.race([mcpClient.getPositions(), timeoutPromise])) as any[];
         }
 
+        if (liveOnChainPositions.length >= maxOpenPositions) {
+          const reason = `🛑 Max Concurrent Positions Reached on-chain: Active open positions (${liveOnChainPositions.length}) >= configured limit (${maxOpenPositions}). Order rejected.`;
+          logger.warn(`[Risk Guard] ${signal.symbol} — ${reason}`);
+          return { success: false, error: reason };
+        }
+
         const hasOnChain = liveOnChainPositions.some((p) => p.symbol.replace('-', '/').toUpperCase() === symKey && ((p.sizeBase && p.sizeBase > 0) || (p.sizeUsd && p.sizeUsd > 0)));
         if (hasOnChain) {
           logger.warn(`🛡️ [DUPLICATE GUARD] On-chain position already exists for ${signal.symbol} on Decibel DEX. Order aborted.`);
@@ -1300,7 +1318,6 @@ export class TradeExecutor {
         }
 
         // Check if resting uncancelled orders exist on DEX book for this symbol:
-        let liveOrders: any[] = [];
         let ordersVerified = false;
         try {
           const { onChainPipeline } = require('../pipeline/onchain-sync-pipeline');
@@ -1353,16 +1370,25 @@ export class TradeExecutor {
     try {
       const onChainAllocated = liveOnChainPositions.reduce((sum, p) => sum + (p.allocatedUsd || 0), 0);
       const localAllocated = openTrades.reduce((sum, t) => sum + (t.allocatedUsd || 0), 0);
-      const currentAllocated = Math.max(onChainAllocated, localAllocated);
+      let restingAllocated = 0;
+      if (Array.isArray(liveOrders)) {
+        for (const o of liveOrders) {
+          const oSizeUsd = (Number(o.size) || Number(o.origSize) || 0) * (Number(o.price) || 0);
+          const oLev = Number(o.leverage) || 5;
+          if (oSizeUsd > 0) restingAllocated += (oSizeUsd / oLev);
+        }
+      }
+      const currentAllocated = Math.max(onChainAllocated, localAllocated) + restingAllocated;
       const onChainBal = this.cachedOnChainBalance?.balanceUsd || 0;
       // Real effective budget is capped by config.BUDGET_USD, but cannot exceed real on-chain equity when live
       const liveEquity = (onChainBal > 0 && !config.PAPER_TRADING) ? onChainBal : config.BUDGET_USD;
-      const effectiveBudget = Math.min(config.BUDGET_USD, liveEquity);
+      const effectiveBudget = (config.BUDGET_USD > 0 && liveEquity > 0) ? Math.min(config.BUDGET_USD, liveEquity) : (config.BUDGET_USD || liveEquity);
       const accountEquity = effectiveBudget;
       const availableMargin = Math.max(0, effectiveBudget - currentAllocated);
+      const activePositionsCount = Math.max(openTrades.length, liveOnChainPositions.length);
 
       // 1. Run Pre-Trade Risk Guard
-      const risk = riskGuard.validateSignal(signal, aiEval, accountEquity, availableMargin, currentAllocated, openTrades.length);
+      const risk = riskGuard.validateSignal(signal, aiEval, accountEquity, availableMargin, currentAllocated, activePositionsCount);
       if (!risk.approved) {
         return { success: false, error: risk.reason };
       }
@@ -1424,10 +1450,10 @@ export class TradeExecutor {
           const limitPrice = signal.limitPrice;
           const allowTakerFallback = directivesAny?.layer5?.allowTakerFallback === true || signal.confidence >= 75;
 
-          // 1 Full Candle Waiting Period (default 15m = 900,000ms / 5m = 300,000ms)
-          const defaultCandleWindowMs = 15 * 60 * 1000;
-          const makerTimeoutMs = directivesAny?.makerFillTimeoutMs 
-            || (directivesAny?.optimalEntry?.ttlSeconds ? directivesAny.optimalEntry.ttlSeconds * 1000 : defaultCandleWindowMs);
+          // Adaptive Maker Waiting Period (default 90s, floor 60s, max 120s)
+          const defaultCandleWindowMs = 90 * 1000;
+          const makerTimeoutMs = Math.min(120000, Math.max(60000, directivesAny?.makerFillTimeoutMs 
+            || (directivesAny?.optimalEntry?.ttlSeconds ? directivesAny.optimalEntry.ttlSeconds * 1000 : defaultCandleWindowMs)));
 
           liveResult = await this.executeOnChain(
             signal.symbol,
@@ -1923,9 +1949,28 @@ export class TradeExecutor {
     }
 
     if (txRes.isCancelledByEngine) {
+      const cancelReasonLower = (txRes.cancelReason || '').toLowerCase();
+      const isMarginOrCollateral = cancelReasonLower.includes('margin') ||
+        cancelReasonLower.includes('collateral') ||
+        cancelReasonLower.includes('balance') ||
+        cancelReasonLower.includes('insufficient');
+
+      if (isMarginOrCollateral) {
+        // Enforce 10-minute cool-off on this symbol to prevent spamming Decibel DEX matching engine
+        this.setCollateralCooldown(symbol, 10 * 60 * 1000);
+        logger.warn(`🛑 [COLLATERAL SHIELD] Decibel DEX rejected ${symbol} due to insufficient margin: "${txRes.cancelReason}". Locking symbol for 10m to prevent duplicate order spam.`);
+        return {
+          orderId: clientOrderId,
+          txHash: txRes.txHash,
+          filled: false,
+          isMaker: isMakerPostOnly,
+          cancelledReason: `INSUFFICIENT_COLLATERAL: ${txRes.cancelReason}`,
+        };
+      }
+
       if (isMakerPostOnly) {
         logger.warn(`⚠️ [MAKER ROUTING] Decibel matching engine rejected PostOnly order for ${symbol}: ${txRes.cancelReason}`);
-        if (allowTakerFallback) {
+        if (allowTakerFallback && !isMarginOrCollateral) {
           logger.info(`⚡ [MAKER FALLBACK] Falling back to urgent IOC Taker execution for ${symbol}...`);
           return this.executeOnChain(symbol, side, size, entryPrice, targetLeverage, targetLimitPrice, false, false);
         }
@@ -1942,9 +1987,9 @@ export class TradeExecutor {
     }
 
     if (isMakerPostOnly) {
-      // 1 Full Candle Waiting Window: Honoring strategy/operator setting (default 15m = 900,000ms, floor 300,000ms = 5m)
-      const defaultCandleWindowMs = 15 * 60 * 1000;
-      const timeoutMs = Math.max(300000, makerTimeoutMs ?? defaultCandleWindowMs);
+      // Dynamic Maker Waiting Window: Default 90 seconds (floor 60s, max 120s) instead of 15 minutes!
+      const defaultCandleWindowMs = 90 * 1000;
+      const timeoutMs = Math.min(120000, Math.max(60000, makerTimeoutMs ?? defaultCandleWindowMs));
       const symUpper = symbol.replace('-', '/').toUpperCase();
       const baseConfidence = initialConfidence || 72;
       const minConfidenceGate = confidenceFloor || 68;

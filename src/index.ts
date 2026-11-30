@@ -464,6 +464,23 @@ async function runTradingCycle(): Promise<void> {
             return;
           }
 
+          // Pre-setup filter: Guard against duplicate order spam and limit breach before calling AI Brain
+          const symKey = symbol.replace('-', '/').toUpperCase();
+          if (tradeExecutor.isExecutionInFlight(symKey)) {
+            logger.debug(`[${symbol}] Execution in flight or collateral cooldown active. Skipping.`);
+            return;
+          }
+          const currentOpenTrades = tradeExecutor.getOpenTrades();
+          if (currentOpenTrades.some((t) => t.symbol.replace('-', '/').toUpperCase() === symKey)) {
+            logger.debug(`[${symbol}] Active position already open. Skipping.`);
+            return;
+          }
+          const maxOpenPositions = Number((config as any).MAX_OPEN_POSITIONS) || 2;
+          if (currentOpenTrades.length >= maxOpenPositions) {
+            logger.debug(`[${symbol}] Max open positions (${currentOpenTrades.length} >= ${maxOpenPositions}) reached. Skipping.`);
+            return;
+          }
+
           logger.info(
             `🎯 [SETUP DETECTED] ${symbol} ${signal.action} Triggered! ` +
             `SMA Alignment: ${signal.indicators.smaAlignment || 'NEUTRAL'} | SMA Cross: ${signal.indicators.smaCrossover || signal.indicators.emaCrossover} | ` +
