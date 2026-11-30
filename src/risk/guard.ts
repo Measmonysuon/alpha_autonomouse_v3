@@ -501,9 +501,8 @@ export class RiskGuard {
     } catch {}
     const activeDirectives: any = directives || simLabBundle;
 
-    const clientMaxOpen = Number((config as any).MAX_OPEN_POSITIONS) || 2;
-    const simLabMaxOpen = activeDirectives?.portfolioLimits?.maxConcurrentPositions;
-    const maxOpenPositions = typeof simLabMaxOpen === 'number' ? Math.min(clientMaxOpen, simLabMaxOpen) : clientMaxOpen;
+    const clientMaxOpen = Number((config as any).MAX_OPEN_POSITIONS);
+    const maxOpenPositions = (clientMaxOpen > 0) ? clientMaxOpen : 2;
     if (openPositionsCount >= maxOpenPositions) {
       const reason = `🛑 Max Concurrent Positions Reached: Active open positions (${openPositionsCount}) >= configured limit (${maxOpenPositions}). Order rejected.`;
       logger.warn(`[Risk Guard] ${signal.symbol} — ${reason}`);
@@ -523,16 +522,8 @@ export class RiskGuard {
       }
     } catch {}
 
-    if (sameDirCount >= 2) {
-      const reason = `🛑 Directional Basket Cap Reached: Maximum 2 concurrent ${action} positions active. New ${action} for ${signal.symbol} blocked for portfolio diversification.`;
-      logger.warn(`[Risk Guard] ${signal.symbol} — ${reason}`);
-      return this.reject(reason, directives, accountEquity, availableMargin);
-    }
-
-    const userConfiguredMaxPos = Number((config as any).MAX_POSITION_USD) || 80.0;
-    const maxDirMargin = Math.max(userConfiguredMaxPos, Math.min(accountEquity > 0 ? accountEquity : 100.0, 100.0));
-    if (sameDirMargin >= maxDirMargin) {
-      const reason = `🛑 Directional Margin Ceiling Reached: Total ${action} margin deployed is $${sameDirMargin.toFixed(2)} (>= $${maxDirMargin.toFixed(2)} limit). New ${action} blocked to prevent correlated beta cascade.`;
+    if (sameDirCount >= maxOpenPositions) {
+      const reason = `🛑 Directional Basket Cap Reached: Maximum ${maxOpenPositions} concurrent ${action} positions active. New ${action} for ${signal.symbol} blocked for portfolio diversification.`;
       logger.warn(`[Risk Guard] ${signal.symbol} — ${reason}`);
       return this.reject(reason, directives, accountEquity, availableMargin);
     }
@@ -552,6 +543,16 @@ export class RiskGuard {
       logger.warn(`[Risk Guard] ${signal.symbol} — ${reason}`);
       return this.reject(reason, directives, accountEquity, availableMargin);
     }
+
+    const userConfiguredMaxPos = Number((config as any).MAX_POSITION_USD);
+    const maxDirMargin = (userConfiguredMaxPos > 0)
+      ? Math.max(userConfiguredMaxPos, effectiveBudget)
+      : effectiveBudget;
+    if (sameDirMargin >= maxDirMargin) {
+      const reason = `🛑 Directional Margin Ceiling Reached: Total ${action} margin deployed is $${sameDirMargin.toFixed(2)} (>= $${maxDirMargin.toFixed(2)} limit). New ${action} blocked to prevent correlated beta cascade.`;
+      logger.warn(`[Risk Guard] ${signal.symbol} — ${reason}`);
+      return this.reject(reason, directives, accountEquity, availableMargin);
+    }
     const maxBudget = effectiveBudget;
     if (currentAllocatedUsd >= maxBudget) {
       const reason = `🛑 Budget Exhausted: Currently deployed $${currentAllocatedUsd.toFixed(2)} reaches max budget $${maxBudget.toFixed(2)} (Configured: $${config.BUDGET_USD.toFixed(2)}, Real Equity: $${accountEquity.toFixed(2)}).`;
@@ -566,14 +567,13 @@ export class RiskGuard {
     }
 
     const remainingBudget = Math.max(0, maxBudget - currentAllocatedUsd);
-    const clientMaxPos = Number((config as any).MAX_POSITION_USD) > 0
-      ? Number((config as any).MAX_POSITION_USD)
-      : remainingBudget;
-    const simLabMaxPos = activeDirectives?.portfolioLimits?.maxPositionUsd || activeDirectives?.pairDirectives?.[signal.symbol]?.maxPositionUsd;
-    const effectiveMaxPosCeiling = (typeof simLabMaxPos === 'number' && simLabMaxPos > 0)
-      ? Math.min(clientMaxPos, simLabMaxPos)
-      : clientMaxPos;
-    const userMaxPosUsd = Math.min(effectiveMaxPosCeiling, remainingBudget);
+    // User Max Position: Strictly governed by config.MAX_POSITION_USD or config.MAX_ALLOC_PCT
+    const clientMaxPos = Number((config as any).MAX_POSITION_USD);
+    const userMaxPosUsd = (clientMaxPos > 0)
+      ? Math.min(clientMaxPos, remainingBudget)
+      : ((config.MAX_ALLOC_PCT && config.MAX_ALLOC_PCT > 0)
+          ? Math.min(remainingBudget, Number((maxBudget * (config.MAX_ALLOC_PCT / 100)).toFixed(2)))
+          : remainingBudget);
 
     const normSym = signal.symbol.toUpperCase().replace('-', '/');
     const pairDir = activeDirectives?.pairDirectives?.[normSym] || activeDirectives?.pairDirectives?.[signal.symbol];
@@ -596,82 +596,39 @@ export class RiskGuard {
     const configuredMinMargin = Number((config as any).MIN_POSITION_USD);
     const minMarginFloor = (configuredMinMargin > 0)
       ? Math.min(configuredMinMargin, remainingBudget)
-      : Math.max(15.0, Math.min(remainingBudget, Number((maxBudget * 0.20).toFixed(2))));
+      : ((config.MIN_ALLOC_PCT && config.MIN_ALLOC_PCT > 0)
+          ? Math.min(userMaxPosUsd, Number((maxBudget * (config.MIN_ALLOC_PCT / 100)).toFixed(2)))
+          : Math.min(userMaxPosUsd, Math.max(1.0, Number((maxBudget * 0.20).toFixed(2)))));
 
     const clientMinPosUsd = isReversalLoop
       ? ((signal as any).customMarginUsd || minMarginFloor)
-      : (configuredMinMargin > 0 ? Math.min(configuredMinMargin, remainingBudget) : minMarginFloor);
+      : minMarginFloor;
 
-    let stratMinMargin = isReversalLoop
-      ? ((signal as any).customMarginUsd || minMarginFloor)
-      : Math.min(
-          userMaxPosUsd,
-          Math.max(
-            minMarginFloor,
-            clientMinPosUsd,
-            activeDirectives?.strategy?.layer5?.minMarginUsd ??
-            (activeDirectives?.strategy as any)?.minMarginUsd ??
-            minMarginFloor,
-          )
-        );
+    let stratMinMargin = Math.min(userMaxPosUsd, clientMinPosUsd);
 
     let targetAllocUsd: number;
     if (isReversalLoop) {
-      targetAllocUsd = Math.min((signal as any).customMarginUsd || minMarginFloor, remainingBudget);
+      targetAllocUsd = Math.min((signal as any).customMarginUsd || stratMinMargin, remainingBudget);
     } else {
-      // Dynamic Percentage Sizing: Respects client working budget and pair tier allocation %
-      const pairAllocPct = (typeof pairDir?.tierAllocPct === 'number')
-        ? pairDir.tierAllocPct
-        : (typeof (activeDirectives?.strategy?.maxAllocPct) === 'number' ? activeDirectives.strategy.maxAllocPct : config.MAX_ALLOC_PCT);
-      const effectiveAllocPct = Math.min(pairAllocPct, config.MAX_ALLOC_PCT || 100);
-
-      const baseTargetAlloc = Math.min(
-        remainingBudget,
-        maxBudget * (effectiveAllocPct / 100),
-        userMaxPosUsd,
-      );
-      targetAllocUsd = Number((baseTargetAlloc * macroMultiplier).toFixed(2));
-
-      // Dynamic Confluence Score Sizing Scale:
+      // Dynamic Sizing: Sized between stratMinMargin and userMaxPosUsd based on signal confidence
       const confScore = signal.confidence || 75;
       const baseGate = activeDirectives?.strategy?.layer5?.minConfidenceGate || 70;
       const confFactor = Math.min(1.0, Math.max(0.0, (confScore - baseGate) / Math.max(10, 100 - baseGate)));
-      const maxConfluenceAlloc = Math.min(remainingBudget, userMaxPosUsd);
-      const confluenceScaledAlloc = stratMinMargin + (confFactor * Math.max(0, maxConfluenceAlloc - stratMinMargin));
-      targetAllocUsd = Math.max(targetAllocUsd, Number(confluenceScaledAlloc.toFixed(2)));
+      
+      const allocRange = Math.max(0, userMaxPosUsd - stratMinMargin);
+      targetAllocUsd = Number((stratMinMargin + (confFactor * allocRange)).toFixed(2));
 
-      // Kronos Confidence-Calibrated Sizing Multiplier (0.3x for chop up to 1.0x for high conviction)
-      if (typeof pairDir?.confidenceSizing?.positionMultiplier === 'number') {
-        const kronosMult = Math.max(0.3, Math.min(1.0, pairDir.confidenceSizing.positionMultiplier));
-        targetAllocUsd = Number((targetAllocUsd * kronosMult).toFixed(2));
-        if (kronosMult !== 1.0) {
-          logger.info(`[Risk Guard] ${signal.symbol} — Kronos confidence sizing multiplier applied: ${kronosMult.toFixed(2)}x (Confidence: ${pairDir?.confidenceSizing?.confidenceScore || 'N/A'}, Adjusted Allocation: $${targetAllocUsd.toFixed(2)})`);
-        }
+      // Macro multiplier scaling if available
+      if (macroMultiplier !== 1.0) {
+        targetAllocUsd = Number((targetAllocUsd * macroMultiplier).toFixed(2));
       }
-      // Counter-trend asymmetric sizing dampener (0.5x margin allocation)
-      if (isCounterTrendTrade) {
-        targetAllocUsd = Number((targetAllocUsd * 0.5).toFixed(2));
-        logger.info(`⚖️ [Risk Guard] ${signal.symbol} — Counter-trend 0.5x margin dampener applied: New Target Alloc $${targetAllocUsd.toFixed(2)}`);
-      }
-
-      // Rolling-Window Transitional Regime sizing dampener (0.5x margin allocation)
-      try {
-        const { getPairRollingDirectives } = require('../pipeline/sim-consumer');
-        const pairRolling = getPairRollingDirectives(signal.symbol);
-        if (pairRolling?.wfeDirective === 'REDUCE_SIZE_HALF') {
-          targetAllocUsd = Number((targetAllocUsd * 0.5).toFixed(2));
-          logger.info(`🔬 [Risk Guard] ${signal.symbol} — Rolling-Window Transitional WFE (${pairRolling.wfe.toFixed(2)}) 0.5x margin dampener applied: New Target Alloc $${targetAllocUsd.toFixed(2)}`);
-        }
-      } catch {}
     }
 
-    // Enforce strategy minimum margin floor
-    targetAllocUsd = Math.max(targetAllocUsd, stratMinMargin);
-
-    // STRICT HARD CLAMPS:
-    // 1. Can NEVER exceed userMaxPosUsd (ceiling)
-    // 2. Can NEVER exceed remainingBudget ($200 - deployed)
-    targetAllocUsd = Math.min(targetAllocUsd, userMaxPosUsd, remainingBudget);
+    // STRICT USER BOUNDS:
+    // 1. Never below stratMinMargin (user's sovereign min setting)
+    // 2. Never above userMaxPosUsd (user's sovereign max setting)
+    // 3. Never above remainingBudget (budget ceiling)
+    targetAllocUsd = Math.max(stratMinMargin, Math.min(targetAllocUsd, userMaxPosUsd, remainingBudget));
 
     if (targetAllocUsd < stratMinMargin) {
       const reason = `🛑 Remaining budget ($${remainingBudget.toFixed(2)}) is insufficient for minimum margin allocation of $${stratMinMargin.toFixed(2)} (allocated: $${targetAllocUsd.toFixed(2)}).`;
@@ -732,51 +689,36 @@ export class RiskGuard {
     }
 
     if (bufferedSlDistPct > 0 && leverage > 0) {
-      const projectedLossAtMinMargin = stratMinMargin * bufferedSlDistPct * leverage;
-      
-      // ALLOWANCE FOR ROUND-LOT MINIMUM: Allow stratMinMargin if projected loss is within
-      // user risk ceiling with a 1.25x round-lot tolerance (or baseline floor $10.00)
-      const maxPermissibleLoss = Math.max(userAuthorizedLossCeiling * 1.25, 10.00);
+      const projectedLossAtAlloc = targetAllocUsd * bufferedSlDistPct * leverage;
 
-      // Dynamic Risk-Parity Adaptation:
-      // If stratMinMargin at target leverage risks more than maxPermissibleLoss,
-      // dynamically scale down stratMinMargin to maxSafeMarginForRisk (down to floor)
-      // so the trade CAN be taken safely within the risk ceiling rather than staying silent!
-      if (projectedLossAtMinMargin > maxPermissibleLoss) {
-        const maxSafeMarginForRisk = Math.floor((maxPermissibleLoss / (bufferedSlDistPct * leverage)) * 100) / 100;
-        const decibelAbsoluteFloor = Math.min(25.0, stratMinMargin);
-
-        if (maxSafeMarginForRisk >= decibelAbsoluteFloor) {
+      if (userAuthorizedLossCeiling > 0 && projectedLossAtAlloc > userAuthorizedLossCeiling) {
+        const safeAlloc = Math.floor((userAuthorizedLossCeiling / (bufferedSlDistPct * leverage)) * 100) / 100;
+        if (safeAlloc >= stratMinMargin) {
           logger.info(
-            `⚖️ [Risk Guard] ${signal.symbol} — Auto-scaled minimum margin from $${stratMinMargin.toFixed(2)} to $${maxSafeMarginForRisk.toFixed(2)} ` +
-            `to safely fit within risk ceiling ($${userAuthorizedLossCeiling.toFixed(2)}) without staying silent.`
+            `🛡️ [RISK PARITY CAP] ${signal.symbol} — Allocation capped from $${targetAllocUsd.toFixed(2)} to $${safeAlloc.toFixed(2)} ` +
+            `to guarantee max SL loss is strictly ≤ $${userAuthorizedLossCeiling.toFixed(2)} (${(bufferedSlDistPct * 100).toFixed(2)}% buffered SL dist @ ${leverage}x)`
           );
-          stratMinMargin = maxSafeMarginForRisk;
+          targetAllocUsd = safeAlloc;
         } else {
-          const reason = `🛑 [HARD RISK REJECTION] Even minimum contract margin ($${decibelAbsoluteFloor.toFixed(2)}) at ${leverage}x leverage ` +
-            `would risk $${(decibelAbsoluteFloor * bufferedSlDistPct * leverage).toFixed(2)} on stop out, which strictly exceeds the user risk ceiling ` +
-            `of $${userAuthorizedLossCeiling.toFixed(2)} (${userRiskPct}% of $${effectiveCapitalBase.toFixed(2)}). Trade aborted to protect capital.`;
-          logger.warn(reason);
-          return this.reject(reason, directives, accountEquity, availableMargin);
+          const projectedLossAtMin = stratMinMargin * bufferedSlDistPct * leverage;
+          if (projectedLossAtMin <= userAuthorizedLossCeiling * 1.5) {
+            targetAllocUsd = stratMinMargin;
+            logger.info(
+              `⚖️ [Risk Guard] ${signal.symbol} — Keeping user configured minimum margin ($${stratMinMargin.toFixed(2)}) ` +
+              `with projected loss $${projectedLossAtMin.toFixed(2)} within tolerance of risk ceiling ($${userAuthorizedLossCeiling.toFixed(2)}).`
+            );
+          } else {
+            const reason = `🛑 [HARD RISK REJECTION] Configured minimum margin ($${stratMinMargin.toFixed(2)}) at ${leverage}x leverage ` +
+              `would risk $${projectedLossAtMin.toFixed(2)} on stop out, strictly exceeding user risk ceiling ` +
+              `of $${userAuthorizedLossCeiling.toFixed(2)} (${userRiskPct}% of $${effectiveCapitalBase.toFixed(2)}). Trade aborted to protect capital.`;
+            logger.warn(reason);
+            return this.reject(reason, directives, accountEquity, availableMargin);
+          }
         }
-      }
-
-      // Max safe allocation guaranteeing stop loss does not exceed userAuthorizedLossCeiling
-      const maxSafeAllocForSl = Math.max(
-        stratMinMargin,
-        userAuthorizedLossCeiling / (bufferedSlDistPct * leverage)
-      );
-
-      if (targetAllocUsd > maxSafeAllocForSl) {
-        logger.info(
-          `🛡️ [RISK PARITY CAP] ${signal.symbol} — Allocation capped from $${targetAllocUsd.toFixed(2)} to $${maxSafeAllocForSl.toFixed(2)} ` +
-          `to guarantee max SL loss is strictly ≤ $${userAuthorizedLossCeiling.toFixed(2)} (${(bufferedSlDistPct * 100).toFixed(2)}% buffered SL dist @ ${leverage}x)`
-        );
-        targetAllocUsd = Number(maxSafeAllocForSl.toFixed(2));
       }
     }
 
-    // Clamp allocation so directional margin does not exceed $80 limit
+    // Clamp allocation so directional margin does not exceed directional margin ceiling
     const remainingDirMargin = Math.max(0, maxDirMargin - sameDirMargin);
     if (targetAllocUsd > remainingDirMargin) {
       logger.info(
@@ -793,7 +735,7 @@ export class RiskGuard {
     const positionSizeUsd = targetAllocUsd * leverage;
 
     // Safety sanity check: block anomalous sizing beyond configured budget x maxLeverage
-    const maxAllowedNotional = (config.BUDGET_USD * clientMaxLev) * 1.10;
+    const maxAllowedNotional = (maxBudget * clientMaxLev) * 1.25;
     if (positionSizeUsd > maxAllowedNotional) {
       const reason = `🛑 Safety Cap: Sizing calculation anomaly ($${positionSizeUsd.toFixed(2)}) exceeds absolute max allowable notional ($${maxAllowedNotional.toFixed(2)}). Order aborted.`;
       logger.error(`[Risk Guard] ${reason}`);
