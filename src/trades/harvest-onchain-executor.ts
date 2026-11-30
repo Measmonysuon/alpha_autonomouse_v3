@@ -52,6 +52,10 @@ export class HarvestOnChainExecutor {
     return (symbol || '').toUpperCase().replace(/[-_/]/g, '');
   }
 
+  public isLocked(symbol: string): boolean {
+    return this.inFlightLocks.has(this.norm(symbol));
+  }
+
   /**
    * Execute an on-chain harvest or position scale-out
    */

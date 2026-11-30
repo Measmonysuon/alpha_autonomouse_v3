@@ -30,6 +30,7 @@ import { smaReversalEngine } from './engine/sma-reversal-engine';
 import { decibelPriceFeed } from './pipeline/decibel-price-feed';
 
 let isRunning = false;
+let isCycleRunning = false;
 let mainLoopTimer: NodeJS.Timeout | null = null;
 let positionPollTimer: NodeJS.Timeout | null = null;
 let cycleCount = 0;
@@ -82,7 +83,13 @@ function printBanner(): void {
 }
 
 async function runTradingCycle(): Promise<void> {
-  const isReady = isClientConfigured() || isPaperReady();
+  if (isCycleRunning) {
+    logger.debug('⏳ [CYCLE MUTEX] Trading cycle already in progress; skipping overlap.');
+    return;
+  }
+  isCycleRunning = true;
+  try {
+    const isReady = isClientConfigured() || isPaperReady();
   if (!isReady && cycleCount % 6 === 0) {
     logger.info('⏳ [AGENT PRE-ONBOARD] Live market scanner active. Trade routing locked until operator credentials are configured via Web Dashboard (http://localhost:5050)...');
   }
@@ -466,8 +473,8 @@ async function runTradingCycle(): Promise<void> {
 
           // Pre-setup filter: Guard against duplicate order spam and limit breach before calling AI Brain
           const symKey = symbol.replace('-', '/').toUpperCase();
-          if (tradeExecutor.isExecutionInFlight(symKey)) {
-            logger.debug(`[${symbol}] Execution in flight or collateral cooldown active. Skipping.`);
+          if (tradeExecutor.hasActiveRestingOrder(symKey) || tradeExecutor.isExecutionInFlight(symKey)) {
+            logger.debug(`[${symbol}] Execution in flight, active resting order, or collateral cooldown active. Skipping.`);
             return;
           }
           const currentOpenTrades = tradeExecutor.getOpenTrades();
@@ -476,8 +483,9 @@ async function runTradingCycle(): Promise<void> {
             return;
           }
           const maxOpenPositions = Number((config as any).MAX_OPEN_POSITIONS) || 2;
-          if (currentOpenTrades.length >= maxOpenPositions) {
-            logger.debug(`[${symbol}] Max open positions (${currentOpenTrades.length} >= ${maxOpenPositions}) reached. Skipping.`);
+          const totalActiveOrPending = currentOpenTrades.length + tradeExecutor.getActiveRestingOrdersCount();
+          if (totalActiveOrPending >= maxOpenPositions) {
+            logger.debug(`[${symbol}] Max open/pending positions (${totalActiveOrPending} >= ${maxOpenPositions}) reached. Skipping.`);
             return;
           }
 
@@ -670,6 +678,9 @@ async function runTradingCycle(): Promise<void> {
 
   // 8. Broadcast live updated market confluence to Web Dashboard clients
   broadcastState();
+  } finally {
+    isCycleRunning = false;
+  }
 }
 
 async function bootstrap(): Promise<void> {

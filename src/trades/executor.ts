@@ -138,6 +138,18 @@ export interface TradeDatabase {
 
 const TRADES_FILE_PATH = path.resolve(process.cwd(), 'data/trades.json');
 
+export interface ActiveRestingOrder {
+  orderId: string;
+  clientOrderId: string;
+  symbol: string;
+  side: 'buy' | 'sell';
+  price: number;
+  size: number;
+  placedAt: number;
+  timeoutAt: number;
+  allocatedMarginUsd: number;
+}
+
 export class TradeExecutor {
   private aptos?: Aptos;
   private aptosAccount?: Account;
@@ -152,6 +164,8 @@ export class TradeExecutor {
   private collateralCooldowns: Map<string, number> = new Map();
   private configuredLeverages: Map<string, number> = new Map();
   private autoArmCooldownMap: Map<string, number> = new Map();
+  private activeRestingOrders: Map<string, ActiveRestingOrder> = new Map();
+  private executionQueue: Promise<any> = Promise.resolve();
 
   constructor() {
     this.ensureDataDirectory();
@@ -159,25 +173,104 @@ export class TradeExecutor {
     this.initAptosSigner();
   }
 
+  public hasActiveRestingOrder(symbol: string): boolean {
+    const key = symbol.replace('-', '/').toUpperCase();
+    const ord = this.activeRestingOrders.get(key);
+    if (!ord) return false;
+    if (Date.now() > ord.timeoutAt + 10000) {
+      this.activeRestingOrders.delete(key);
+      return false;
+    }
+    return true;
+  }
+
+  public getActiveRestingOrder(symbol: string): ActiveRestingOrder | undefined {
+    const key = symbol.replace('-', '/').toUpperCase();
+    const ord = this.activeRestingOrders.get(key);
+    if (!ord) return undefined;
+    if (Date.now() > ord.timeoutAt + 10000) {
+      this.activeRestingOrders.delete(key);
+      return undefined;
+    }
+    return ord;
+  }
+
+  public getActiveRestingOrdersCount(): number {
+    const now = Date.now();
+    let count = 0;
+    for (const [k, ord] of this.activeRestingOrders.entries()) {
+      if (now <= ord.timeoutAt + 10000) count++;
+      else this.activeRestingOrders.delete(k);
+    }
+    return count;
+  }
+
+  public registerRestingOrder(order: ActiveRestingOrder): void {
+    const key = order.symbol.replace('-', '/').toUpperCase();
+    this.activeRestingOrders.set(key, order);
+    this.markExecutionInFlight(key);
+    logger.info(`🏛️ [RESTING REGISTRY] Registered active resting order ${order.clientOrderId} for ${key} ($${order.price} | $${order.allocatedMarginUsd.toFixed(2)} margin)`);
+  }
+
+  public unregisterRestingOrder(symbol: string): void {
+    const key = symbol.replace('-', '/').toUpperCase();
+    if (this.activeRestingOrders.has(key)) {
+      this.activeRestingOrders.delete(key);
+      logger.info(`🏛️ [RESTING REGISTRY] Unregistered resting order for ${key}`);
+    }
+  }
+
+  public getTotalRestingAllocatedMargin(): number {
+    let total = 0;
+    const now = Date.now();
+    for (const [key, ord] of this.activeRestingOrders.entries()) {
+      if (now <= ord.timeoutAt + 10000) {
+        total += (ord.allocatedMarginUsd || 0);
+      } else {
+        this.activeRestingOrders.delete(key);
+      }
+    }
+    return total;
+  }
+
+  public setPairCooldown(symbol: string, durationMs = 180000, reason = 'ORDER_COOLDOWN'): void {
+    const key = symbol.replace('-', '/').toUpperCase();
+    this.collateralCooldowns.set(key, Date.now() + durationMs);
+    this.inFlightSymbols.add(key);
+    logger.info(`⏳ [PAIR COOLDOWN] ${key} locked for ${durationMs / 1000}s (${reason})`);
+  }
+
   public markExecutionInFlight(symbol: string, durationMs?: number): void {
     const key = symbol.replace('-', '/').toUpperCase();
     this.inFlightSymbols.add(key);
     if (durationMs && durationMs > 0) {
-      setTimeout(() => this.inFlightSymbols.delete(key), durationMs);
+      setTimeout(() => {
+        if (!this.hasActiveRestingOrder(key)) {
+          this.inFlightSymbols.delete(key);
+        }
+      }, durationMs);
     }
   }
 
   public setCollateralCooldown(symbol: string, durationMs = 600000): void {
     const key = symbol.replace('-', '/').toUpperCase();
     this.collateralCooldowns.set(key, Date.now() + durationMs);
+    this.inFlightSymbols.add(key);
   }
 
   public clearExecutionInFlight(symbol: string): void {
-    this.inFlightSymbols.delete(symbol.replace('-', '/').toUpperCase());
+    const key = symbol.replace('-', '/').toUpperCase();
+    if (this.hasActiveRestingOrder(key)) return;
+    const cooldownExp = this.collateralCooldowns.get(key) || 0;
+    if (Date.now() < cooldownExp) return;
+    this.inFlightSymbols.delete(key);
   }
 
   public isExecutionInFlight(symbol: string): boolean {
     const key = symbol.replace('-', '/').toUpperCase();
+    if (this.hasActiveRestingOrder(key)) {
+      return true;
+    }
     const cooldownExp = this.collateralCooldowns.get(key) || 0;
     if (Date.now() < cooldownExp) {
       return true;
@@ -1254,6 +1347,22 @@ export class TradeExecutor {
     signal: StandaloneSignal,
     aiEval: AIBrainEvaluation,
   ): Promise<{ success: boolean; trade?: TradeRecord; error?: string }> {
+    // Chain behind current in-flight execution so pre-trade validation is 100% serialized and atomic
+    const prevQueue = this.executionQueue;
+    let release: () => void = () => {};
+    this.executionQueue = new Promise<void>((resolve) => { release = resolve; });
+    await prevQueue.catch(() => {});
+    try {
+      return await this.executeTradeInternal(signal, aiEval);
+    } finally {
+      release();
+    }
+  }
+
+  private async executeTradeInternal(
+    signal: StandaloneSignal,
+    aiEval: AIBrainEvaluation,
+  ): Promise<{ success: boolean; trade?: TradeRecord; error?: string }> {
     if (!isClientConfigured()) {
       return { success: false, error: 'Agent setup not completed. Please configure credentials on onboarding card.' };
     }
@@ -1263,22 +1372,24 @@ export class TradeExecutor {
     }
 
     const symKey = signal.symbol.replace('-', '/').toUpperCase();
-    if (this.isExecutionInFlight(symKey)) {
-      return { success: false, error: `Execution already in-flight for ${signal.symbol}` };
+    if (this.hasActiveRestingOrder(symKey) || this.isExecutionInFlight(symKey)) {
+      return { success: false, error: `Execution already in-flight or active resting order pending for ${signal.symbol}` };
     }
+    this.markExecutionInFlight(symKey);
 
     // Check if duplicate open trade exists for symbol or execution is already in flight
     const openTrades = this.getOpenTrades();
     const maxOpenPositions = Number((config as any).MAX_OPEN_POSITIONS) || 2;
-    if (openTrades.length >= maxOpenPositions) {
-      const reason = `🛑 Max Concurrent Positions Reached: Active open positions (${openTrades.length}) >= configured limit (${maxOpenPositions}). Order rejected.`;
+    const totalActiveOrPending = openTrades.length + this.getActiveRestingOrdersCount();
+    if (totalActiveOrPending >= maxOpenPositions) {
+      const reason = `🛑 Max Concurrent Positions Reached: Active open/resting positions (${totalActiveOrPending}) >= configured limit (${maxOpenPositions}). Order rejected.`;
       logger.warn(`[Risk Guard] ${signal.symbol} — ${reason}`);
       return { success: false, error: reason };
     }
 
     const existing = openTrades.find((t) => t.symbol.replace('-', '/').toUpperCase() === symKey);
-    if (existing || this.isExecutionInFlight(symKey)) {
-      return { success: false, error: `Position already open or order execution in flight for ${signal.symbol}` };
+    if (existing) {
+      return { success: false, error: `Position already open for ${signal.symbol}` };
     }
 
     // Real-time on-chain position & resting order checks: guarantee we don't open duplicate or stack orders
@@ -1335,7 +1446,7 @@ export class TradeExecutor {
           liveOrders = (await Promise.race([mcpClient.getOrders(signal.symbol), timeoutPromise])) as any[];
         }
 
-        const hasResting = liveOrders.some((o: any) => {
+        const hasResting = this.hasActiveRestingOrder(symKey) || liveOrders.some((o: any) => {
           const oSym = (o.market || o.symbol || '').replace('-', '/').toUpperCase();
           return oSym === symKey || oSym.includes(symKey.split('/')[0]);
         });
@@ -1366,16 +1477,15 @@ export class TradeExecutor {
       }
     }
 
-    this.markExecutionInFlight(symKey);
     try {
       const onChainAllocated = liveOnChainPositions.reduce((sum, p) => sum + (p.allocatedUsd || 0), 0);
       const localAllocated = openTrades.reduce((sum, t) => sum + (t.allocatedUsd || 0), 0);
-      let restingAllocated = 0;
+      let restingAllocated = this.getTotalRestingAllocatedMargin();
       if (Array.isArray(liveOrders)) {
         for (const o of liveOrders) {
           const oSizeUsd = (Number(o.size) || Number(o.origSize) || 0) * (Number(o.price) || 0);
           const oLev = Number(o.leverage) || 5;
-          if (oSizeUsd > 0) restingAllocated += (oSizeUsd / oLev);
+          if (oSizeUsd > 0) restingAllocated = Math.max(restingAllocated, oSizeUsd / oLev);
         }
       }
       const currentAllocated = Math.max(onChainAllocated, localAllocated) + restingAllocated;
@@ -1385,7 +1495,7 @@ export class TradeExecutor {
       const effectiveBudget = (config.BUDGET_USD > 0 && liveEquity > 0) ? Math.min(config.BUDGET_USD, liveEquity) : (config.BUDGET_USD || liveEquity);
       const accountEquity = effectiveBudget;
       const availableMargin = Math.max(0, effectiveBudget - currentAllocated);
-      const activePositionsCount = Math.max(openTrades.length, liveOnChainPositions.length);
+      const activePositionsCount = Math.max(openTrades.length, liveOnChainPositions.length) + (this.activeRestingOrders.size > 0 ? this.activeRestingOrders.size : 0);
 
       // 1. Run Pre-Trade Risk Guard
       const risk = riskGuard.validateSignal(signal, aiEval, accountEquity, availableMargin, currentAllocated, activePositionsCount);
@@ -1826,12 +1936,29 @@ export class TradeExecutor {
     }
 
     // PRE-FLIGHT DOUBLE ORDER SHIELD:
-    // Query Decibel DEX to ensure no resting order exists for this market before placing a new one.
-    // If a resting limit order exists (e.g. from an orphaned container run or previous cycle), cancel it first.
+    // Query Decibel DEX to check resting orders for this market before placing a new one.
+    // If our own order is actively resting on the book, DO NOT CANCEL IT! Abort new order.
+    // If an orphaned resting order exists (e.g. from an old crashed container), sweep it clean first.
     try {
       const restingOrders = await mcpClient.getOrders(symbol);
       if (restingOrders && restingOrders.length > 0) {
-        logger.warn(`🛡️ [DOUBLE ORDER SHIELD] Found ${restingOrders.length} existing resting order(s) for ${symbol} on Decibel DEX. Sweeping before placing new order...`);
+        const activeLocal = this.getActiveRestingOrder(symbol);
+        const hasOurActive = activeLocal && restingOrders.some((ord: any) => {
+          const cid = ord.clientOrderId || ord.client_order_id;
+          return cid === activeLocal.clientOrderId;
+        });
+        if (hasOurActive) {
+          logger.warn(`🛡️ [RESTING ORDER SHIELD] Order ${activeLocal.clientOrderId} for ${symbol} is already actively resting on Decibel DEX. Aborting duplicate placement.`);
+          return {
+            orderId: activeLocal.clientOrderId,
+            txHash: '',
+            filled: false,
+            isMaker: true,
+            cancelledReason: 'ACTIVE_RESTING_ORDER_EXISTS',
+          };
+        }
+
+        logger.warn(`🛡️ [DOUBLE ORDER SHIELD] Found ${restingOrders.length} stale/orphaned resting order(s) for ${symbol} on Decibel DEX. Sweeping clean before placing new order...`);
         for (const ord of restingOrders) {
           const cid = ord.clientOrderId || ord.client_order_id;
           if (cid) {
@@ -1949,6 +2076,7 @@ export class TradeExecutor {
     }
 
     if (txRes.isCancelledByEngine) {
+      this.unregisterRestingOrder(symbol);
       const cancelReasonLower = (txRes.cancelReason || '').toLowerCase();
       const isMarginOrCollateral = cancelReasonLower.includes('margin') ||
         cancelReasonLower.includes('collateral') ||
@@ -1994,6 +2122,18 @@ export class TradeExecutor {
       const baseConfidence = initialConfidence || 72;
       const minConfidenceGate = confidenceFloor || 68;
 
+      this.registerRestingOrder({
+        orderId: clientOrderId,
+        clientOrderId,
+        symbol,
+        side,
+        price: limitPrice > 0 ? limitPrice : refPrice,
+        size: effectiveBase,
+        placedAt: Date.now(),
+        timeoutAt: Date.now() + timeoutMs,
+        allocatedMarginUsd: (effectiveBase * (limitPrice > 0 ? limitPrice : refPrice)) / (targetLeverage || 5),
+      });
+
       logger.info(
         `⏳ [DYNAMIC MAKER POST-ONLY] Resting order active at $${limitPrice.toFixed(4)} | ` +
         `Initial Conf: ${baseConfidence.toFixed(1)}% (Floor: ${minConfidenceGate}%) | ` +
@@ -2025,6 +2165,7 @@ export class TradeExecutor {
             // Fully or substantially filled (>= 90% of target order size)
             if (posSize >= effectiveBase * 0.90) {
               fillConfirmed = true;
+              this.unregisterRestingOrder(symbol);
               logger.info(`⚡ [MAKER FILLED] Confirmed Maker execution on Decibel DEX! Symbol=${symbol} Entry=$${actualFillPrice} Size=${actualFillSize} (${fillPct.toFixed(1)}% complete fill, Zero Taker Fee Captured)`);
               break;
             } else {
@@ -2035,6 +2176,24 @@ export class TradeExecutor {
         } catch (pollErr: any) {
           logger.debug(`Fill poll ${poll} notice: ${pollErr?.message || pollErr}`);
         }
+
+        // 1b. Check if order was cancelled or expired on Decibel DEX order book
+        try {
+          const liveDEXOrders = await mcpClient.getOrders(symbol);
+          const isStillResting = Array.isArray(liveDEXOrders) && liveDEXOrders.some((o: any) => {
+            const cid = o.clientOrderId || o.client_order_id;
+            return cid === clientOrderId;
+          });
+          if (!isStillResting && actualFillSize === 0) {
+            const posCheck = await mcpClient.getPositions();
+            const p = posCheck.find((pos) => pos.symbol.replace('-', '/').toUpperCase() === symUpper);
+            if (!p || Number(p.sizeBase || (p as any)?.size || 0) === 0) {
+              logger.warn(`ℹ️ [MAKER EXPIRED] Order ${clientOrderId} for ${symbol} no longer on Decibel DEX book. Concluding wait.`);
+              earlyCancelReason = 'ORDER_NO_LONGER_ON_BOOK';
+              break;
+            }
+          }
+        } catch {}
 
         // 2. Dynamic In-Flight Alpha Thesis & Confidence Evaluation
         try {
@@ -2085,9 +2244,11 @@ export class TradeExecutor {
       // Check if position reached at least 90% by end of window
       if (!fillConfirmed && actualFillSize >= effectiveBase * 0.90) {
         fillConfirmed = true;
+        this.unregisterRestingOrder(symbol);
       }
 
       if (!fillConfirmed) {
+        this.unregisterRestingOrder(symbol);
         if (shouldUpgradeToMarket) {
           try {
             await mcpClient.cancelClientOrder(symbol, clientOrderId);
@@ -2105,7 +2266,7 @@ export class TradeExecutor {
         }
         // Post-Timeout DEX Shield: If cancelled without fill and no fallback, cool off pair for 3m (180s)
         // to prevent immediate re-entry loop churn on the DEX
-        this.markExecutionInFlight(symUpper, allowTakerFallback ? 45000 : 180000);
+        this.setPairCooldown(symUpper, allowTakerFallback ? 45000 : 180000, earlyCancelReason || 'MAKER_TIMEOUT_COOLOFF');
 
         // Post-cancellation check: verify if the order filled right before/during the cancel window
         try {
@@ -2235,106 +2396,20 @@ export class TradeExecutor {
       }
 
       if (hitTp || hitSl) {
-        const priceDiff = isLong ? currentPrice - trade.entryPrice : trade.entryPrice - currentPrice;
-        const pnlPct = (priceDiff / trade.entryPrice) * 100 * trade.leverage;
-        const pnlUsd = (trade.allocatedUsd * pnlPct) / 100;
-        const isProfitable = (isLong ? currentPrice >= trade.entryPrice : currentPrice <= trade.entryPrice) || (pnlUsd >= 0);
-        let exitStatus: 'closed_tp' | 'closed_sl' = 'closed_sl';
-        let exitReasonStr = 'ON_CHAIN_SL';
-
-        if (pnlUsd > 0.05) {
-          exitStatus = 'closed_tp';
-          exitReasonStr = hitTp ? 'ON_CHAIN_TP' : ((trade.breakevenMoved || isProfitable) ? 'TRAILING_TP' : 'DEX_TP_EXTERNAL');
-        } else if (pnlUsd >= 0 && (trade.breakevenMoved || isProfitable)) {
-          exitStatus = 'closed_tp';
-          exitReasonStr = 'BREAKEVEN';
-        } else {
-          exitStatus = 'closed_sl';
-          exitReasonStr = 'ON_CHAIN_SL';
-        }
-
-        trade.status = exitStatus;
-        trade.exitReason = exitReasonStr;
-        trade.exitPrice = currentPrice;
-        trade.closedAt = Date.now();
-        trade.pnlPct = Number(pnlPct.toFixed(2));
-        trade.pnlUsd = Number(pnlUsd.toFixed(2));
-
-        // Lifecycle event & summary
-        if (!trade.lifecycleEvents) trade.lifecycleEvents = [];
-        const durationSec = Math.max(1, Math.round(((trade.closedAt || Date.now()) - trade.openedAt) / 1000));
-        const durationText = durationSec < 60 ? `${durationSec}s` : `${Math.floor(durationSec / 60)}m ${durationSec % 60}s`;
-        const pnlSign = pnlUsd >= 0 ? '+' : '';
-
-        let exitTitle = '';
-        let exitDesc = '';
-        let exitDetails: string[] = [];
-        let summaryReason = '';
-
-        if (exitReasonStr === 'BREAKEVEN' || (trade.breakevenMoved && isProfitable)) {
-          exitTitle = `📉 Price pulled back to $${currentPrice.toFixed(2)} (${durationText} hold): 🛡️ BREAKEVEN PROTECTED EXIT`;
-          exitDesc = `Market touched the Breakeven Stop ($${currentPrice.toFixed(2)} vs stop $${trade.stopLoss.toFixed(2)}). Runner exited on-chain at $${currentPrice.toFixed(2)}, banking ${pnlSign}$${pnlUsd.toFixed(4)} net profit.`;
-          exitDetails = [
-            `Market touched the Breakeven Stop ($${currentPrice.toFixed(2)} vs stop $${trade.stopLoss.toFixed(2)}).`,
-            `Runner exited cleanly on-chain at $${currentPrice.toFixed(2)}.`,
-            `Runner banked ${pnlSign}$${pnlUsd.toFixed(4)} net profit (above entry $${trade.entryPrice.toFixed(2)}).`,
-            `Zero downside capital risk incurred.`
-          ];
-          summaryReason = `Trade reached scale-out and advanced stop loss to breakeven ($${trade.stopLoss.toFixed(2)}). Market pullback cleanly exited the position in net profit (${pnlSign}$${pnlUsd.toFixed(4)}) with capital preserved.`;
-        } else if (exitStatus === 'closed_tp') {
-          exitTitle = `🎯 Target Take Profit Filled @ $${currentPrice.toFixed(2)} (${durationText} hold)`;
-          exitDesc = `Target objective reached. Position exited at $${currentPrice.toFixed(2)}, banking +$${pnlUsd.toFixed(4)} (+${trade.pnlPct}%).`;
-          exitDetails = [
-            `Price reached Take Profit target @ $${currentPrice.toFixed(2)}.`,
-            `Position closed on-chain with full profit captured.`,
-            `Banked +$${pnlUsd.toFixed(4)} net profit.`
-          ];
-          summaryReason = `Trade reached its target Take Profit at $${currentPrice.toFixed(2)}. Momentum continued in trade direction until target liquidity was filled.`;
-        } else {
-          exitTitle = `🛑 Initial Stop Loss Triggered @ $${currentPrice.toFixed(2)} (${durationText} hold)`;
-          exitDesc = `Price moved against position and hit initial hard stop level ($${trade.stopLoss.toFixed(2)}).`;
-          exitDetails = [
-            `Market moved adversely to invalidation level ($${currentPrice.toFixed(2)}).`,
-            `Hard stop loss triggered on-chain to protect account capital.`,
-            `Drawdown capped at -$${Math.abs(pnlUsd).toFixed(4)} (${trade.pnlPct}% margin loss).`
-          ];
-          summaryReason = `Market moved adversely against the entry thesis and reached the predetermined stop loss price of $${trade.stopLoss.toFixed(2)}. On-chain market close executed to cap maximum loss and preserve trading capital.`;
-        }
-
-        trade.lifecycleEvents.push({
-          timestamp: trade.closedAt,
-          stage: 'EXIT',
-          title: exitTitle,
-          description: exitDesc,
-          price: currentPrice,
-          pnlUsd: pnlUsd,
-          details: exitDetails
-        });
-        trade.exitSummary = summaryReason;
-        modified = true;
-
+        const exitReason = hitTp ? 'HARD_TAKE_PROFIT' : 'HARD_STOP_LOSS';
         logger.info(
-          `🔔 [POSITION CLOSED] ${trade.symbol} ${trade.action} reached ${hitTp ? 'TAKE PROFIT' : 'STOP LOSS'} ` +
-          `@ $${currentPrice.toFixed(4)} | PnL: ${pnlPct > 0 ? '+' : ''}${trade.pnlPct}% ($${trade.pnlUsd})`,
+          `🔔 [TP/SL TRIGGER] ${trade.symbol} ${trade.action} reached ${exitReason} @ $${currentPrice.toFixed(4)}. Delegating to HarvestOnChainExecutor...`,
         );
-
-        // Execute real on-chain close on Decibel DEX so trade does not become a ghost zombie position
-        if (!trade.isPaper) {
-          const symKey = trade.symbol.replace('-', '/').toUpperCase();
-          this.markExecutionInFlight(symKey);
-          mcpClient.closePosition(trade.symbol).catch((err: any) => {
-            logger.warn(`Could not close on-chain position for ${trade.symbol} on ${hitTp ? 'TP' : 'SL'}: ${err.message}`);
-          }).finally(() => {
-            setTimeout(() => this.clearExecutionInFlight(symKey), 8000);
-          });
-        }
-
-        // Commit trade state immediately to SQLite and disk before firing telemetry and alerts
-        this.saveTrades();
-
-        // Send real-time Telegram alert
-        telegramNotifier.notifyTradeClosed(trade).catch(() => { });
-        this.notifyTradeClosed(trade);
+        const { harvestOnChainExecutor } = require('./harvest-onchain-executor');
+        harvestOnChainExecutor.executeHarvest({
+          symbol: trade.symbol,
+          closeRatio: 1.0,
+          triggerReason: exitReason,
+          expectedPrice: currentPrice,
+        }).catch((err: any) => {
+          logger.warn(`Failed to execute on-chain close for ${trade.symbol}: ${err.message}`);
+        });
+        continue;
       }
     }
 

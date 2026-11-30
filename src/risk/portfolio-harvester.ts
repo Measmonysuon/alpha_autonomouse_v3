@@ -263,6 +263,9 @@ export class PortfolioHarvester {
       if (!currentPrice || currentPrice <= 0) {
         continue;
       }
+      if (harvestOnChainExecutor.isLocked(trade.symbol)) {
+        continue;
+      }
       trade.currentPrice = currentPrice;
       const isLong = trade.action === 'LONG';
       if (!trade.peakPrice) {
