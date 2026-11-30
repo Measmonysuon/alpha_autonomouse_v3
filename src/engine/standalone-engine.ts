@@ -21,6 +21,17 @@ import { getStrategyForPair, getPairOverrides, getActiveStrategy, getSimPairDire
 import type { LeverageMode, StrategyAttribution, StrategyConfig } from '../strategy/types';
 import { decibelPriceFeed } from '../pipeline/decibel-price-feed';
 
+import {
+  TacticId,
+  MarketRegimeId,
+  REGIME_TACTICAL_TOP3,
+  TACTICAL_REGISTRY,
+  evaluateActiveTactics,
+  TacticalContext,
+  TacticEvaluation,
+} from './tactics-registry';
+import { getLastSyncedBundle } from '../pipeline/sim-consumer';
+
 // ─── Types & Interfaces ────────────────────────────────────────────────────────
 
 export interface KlineBar {
@@ -1448,26 +1459,62 @@ export class StandaloneTradingEngine {
     const allSimDirs = getSimPairDirectives();
     simPairDir = allSimDirs[symbol] || allSimDirs[symbol?.toUpperCase()] || allSimDirs[symbol?.replace('/', '-')] || simPairDir;
 
+    // ── Modular Tactical Suite: Top 3 Regime-Adaptive Tactic Evaluation ──────
+    const bundle = getLastSyncedBundle();
+    const rawRegime = (bundle as any)?.macro?.regime || (bundle as any)?.macroDirective?.marketRegime || simPairDir?.regime || 'SIMULTANEOUS_OUTFLOW';
+    let activeRegime: MarketRegimeId = 'SIMULTANEOUS_OUTFLOW';
+    if (String(rawRegime).includes('EXPANSION') || String(rawRegime).includes('TREND')) {
+      activeRegime = 'TRENDING_EXPANSION';
+    } else if (String(rawRegime).includes('CHOP') || String(rawRegime).includes('RANGE') || String(rawRegime).includes('ROTATIONAL')) {
+      activeRegime = 'RANGING_CHOP';
+    } else if (String(rawRegime).includes('VOLATILITY') || String(rawRegime).includes('SHOCK')) {
+      activeRegime = 'HIGH_VOLATILITY';
+    } else if (String(rawRegime).includes('OUTFLOW')) {
+      activeRegime = 'SIMULTANEOUS_OUTFLOW';
+    }
+
+    // Resolve strictly Top 3 Active Tactics for this regime
+    const bundleTactics = (bundle as any)?.tacticalMatrix?.activeTactics;
+    const activeTactics: TacticId[] = (Array.isArray(bundleTactics) && bundleTactics.length > 0)
+      ? (bundleTactics as TacticId[]).slice(0, 3)
+      : REGIME_TACTICAL_TOP3[activeRegime];
+
+    const bannedSides = (this.directives?.bannedSides || (simPairDir as any)?.bannedSides || []) as ('LONG' | 'SHORT')[];
+
+    const tacticCtx: TacticalContext = {
+      symbol,
+      currentPrice,
+      klines,
+      indicators: ind,
+      extraMetrics: {
+        fundingRate: extraMetrics?.fundingRate,
+        oiChange24h: extraMetrics?.oiChange24h,
+        lsRatio: extraMetrics?.lsRatio,
+        cvdTrend: extraMetrics?.cvdTrend || ind.cvdTrend,
+        change24h,
+      },
+      customParameters: {
+        ...(simPairDir as any)?.tacticalParameters,
+        ...((bundle as any)?.tacticalMatrix?.parameters?.[symbol] || (bundle as any)?.tacticalMatrix?.parameters),
+      },
+      bannedSides,
+    };
+
+    const tacticEval = evaluateActiveTactics(tacticCtx, activeTactics);
+
     // ── Direction Determination ───────────────────────────────────────────────
     let trend: 'BULLISH' | 'BEARISH' | 'NEUTRAL' = 'NEUTRAL';
     let action: 'LONG' | 'SHORT' | 'HOLD' = 'HOLD';
+    let triggeredTactic: TacticEvaluation | null = null;
     const scoreDiff = bullScore - bearScore;
 
-    const hasConfirmedSslSweep = Boolean(
-      (ind.smc?.liquiditySweep?.type === 'BULLISH_SWEEP_SSL' ||
-       ind.smc?.turtleSoup?.type === 'BULLISH_TURTLE_SOUP' ||
-       ind.smcSignal === 'SWEEP_LOW_REVERSAL') &&
-      (ind.lowerWickPct >= 20 || ind.candleColor === 'GREEN')
-    );
-    const hasConfirmedBslSweep = Boolean(
-      (ind.smc?.liquiditySweep?.type === 'BEARISH_SWEEP_BSL' ||
-       ind.smc?.turtleSoup?.type === 'BEARISH_TURTLE_SOUP' ||
-       ind.smcSignal === 'SWEEP_HIGH_REVERSAL') &&
-      (ind.upperWickPct >= 20 || ind.candleColor === 'RED')
-    );
-
-    // V-Bounce Opportunity Priority (Sim Lab Directive)
-    if (simPairDir?.reboundOpportunity?.isReboundActive) {
+    if (tacticEval && tacticEval.triggered && tacticEval.direction !== 'HOLD') {
+      trend = tacticEval.direction === 'LONG' ? 'BULLISH' : 'BEARISH';
+      action = tacticEval.direction;
+      triggeredTactic = tacticEval;
+      reasons.push(`🎯 [ACTIVE TACTIC TRIGGERED: ${tacticEval.tacticName}] ${tacticEval.reasons.join(' | ')}`);
+    } else if (simPairDir?.reboundOpportunity?.isReboundActive && !bannedSides.includes(simPairDir.reboundOpportunity.reboundSide)) {
+      // AI Institutional Rebound (Sim Lab Supercharged Direct Signal)
       if (simPairDir.reboundOpportunity.reboundSide === 'LONG' && scoreDiff > -1.5) {
         trend = 'BULLISH';
         action = 'LONG';
@@ -1477,56 +1524,40 @@ export class StandaloneTradingEngine {
         action = 'SHORT';
         reasons.push(`🚀 V-BOUNCE OPPORTUNITY: Sim Lab confirmed ${simPairDir.reboundOpportunity.summary}`);
       }
-    } else if (hasConfirmedSslSweep && !hasConfirmedBslSweep && scoreDiff > -1.5) {
-      trend = 'BULLISH';
-      action = 'LONG';
-      reasons.push('🎯 LIQUIDITY SWEEP OPPORTUNITY: SSL swing low sweep confirmed with buyer absorption');
-    } else if (hasConfirmedBslSweep && !hasConfirmedSslSweep && scoreDiff < 1.5) {
-      trend = 'BEARISH';
-      action = 'SHORT';
-      reasons.push('🎯 LIQUIDITY SWEEP OPPORTUNITY: BSL swing high sweep confirmed with seller rejection');
     }
 
     if (action === 'HOLD') {
-      if (scoreDiff >= 2) {
+      if (scoreDiff >= 3 && !bannedSides.includes('LONG')) {
         trend = 'BULLISH';
         action = 'LONG';
-      } else if (scoreDiff <= -2) {
+      } else if (scoreDiff <= -3 && !bannedSides.includes('SHORT')) {
         trend = 'BEARISH';
         action = 'SHORT';
       } else {
-        reasons.push('⚖️ Mixed technical signals — standing by for directional expansion');
+        reasons.push('⚖️ Standing by for Top 3 regime-approved tactical triggers');
       }
     }
 
     const isSweepOrReboundEntry = Boolean(
       simPairDir?.reboundOpportunity?.isReboundActive ||
-      (action === 'LONG' && hasConfirmedSslSweep) ||
-      (action === 'SHORT' && hasConfirmedBslSweep)
+      triggeredTactic?.tacticId === 'TACTIC_03_FUNDING_SQUEEZE' ||
+      triggeredTactic?.tacticId === 'TACTIC_04_TURTLE_SOUP'
     );
 
     const isSmaRetestEntry = Boolean(
-      (ind.isNearFastSma || ind.isPullbackBounce) &&
-      ((action === 'LONG' && ind.smaAlignment === 'BULLISH') || (action === 'SHORT' && ind.smaAlignment === 'BEARISH'))
+      triggeredTactic?.tacticId === 'TACTIC_01_SMA_RETEST' ||
+      ((ind.isNearFastSma || ind.isPullbackBounce) &&
+       ((action === 'LONG' && ind.smaAlignment === 'BULLISH') || (action === 'SHORT' && ind.smaAlignment === 'BEARISH')))
     );
 
-    // Dynamic Top 1 Rolling-Window SMA Confluence Veto
-    // The SMA periods are derived dynamically from the rolling-window parameter surface scan per pair.
+    // ── Dynamic Top 1 Rolling-Window SMA Confluence Veto (STRICT: ZERO COUNTER-TREND WAIVERS) ──
     if (ind.smaAlignment && ind.smaAlignment !== 'NEUTRAL') {
       if (action === 'LONG' && ind.smaAlignment === 'BEARISH') {
-        if (isSweepOrReboundEntry) {
-          reasons.push(`⚡ REBOUND / SWEEP CONFLUENCE: Opposing SMA(${ind.fastSmaPeriod}/${ind.slowSmaPeriod}) lag waived for confirmed V-Bounce / Liquidity Sweep.`);
-        } else {
-          reasons.push(`🛑 Confluence Veto: Dynamic SMA(${ind.fastSmaPeriod}/${ind.slowSmaPeriod}) is BEARISH opposing LONG. Decoupled chop trap avoided.`);
-          action = 'HOLD';
-        }
+        reasons.push(`🛑 Confluence Veto: Dynamic SMA(${ind.fastSmaPeriod}/${ind.slowSmaPeriod}) is BEARISH opposing LONG. Counter-trend knife catching prohibited.`);
+        action = 'HOLD';
       } else if (action === 'SHORT' && ind.smaAlignment === 'BULLISH') {
-        if (isSweepOrReboundEntry) {
-          reasons.push(`⚡ REBOUND / SWEEP CONFLUENCE: Opposing SMA(${ind.fastSmaPeriod}/${ind.slowSmaPeriod}) lag waived for confirmed V-Bounce / Liquidity Sweep.`);
-        } else {
-          reasons.push(`🛑 Confluence Veto: Dynamic SMA(${ind.fastSmaPeriod}/${ind.slowSmaPeriod}) is BULLISH opposing SHORT. Decoupled chop trap avoided.`);
-          action = 'HOLD';
-        }
+        reasons.push(`🛑 Confluence Veto: Dynamic SMA(${ind.fastSmaPeriod}/${ind.slowSmaPeriod}) is BULLISH opposing SHORT. Counter-trend shorting into bull trend prohibited.`);
+        action = 'HOLD';
       } else if ((action === 'LONG' && ind.smaAlignment === 'BULLISH') || (action === 'SHORT' && ind.smaAlignment === 'BEARISH')) {
         reasons.push(`✨ Dynamic SMA Confluence: Dynamic SMA(${ind.fastSmaPeriod}/${ind.slowSmaPeriod}) confirms ${action} trend alignment.`);
       }
@@ -1547,7 +1578,26 @@ export class StandaloneTradingEngine {
     let slDist = Math.max(entry * 0.0045, atr * 1.2 * slMultiplier);
     let sl = action === 'LONG' ? entry - slDist : entry + slDist;
 
-    if (simPairDir?.reboundOpportunity?.isReboundActive) {
+    const hasConfirmedSslSweep = Boolean(
+      (ind.smc?.liquiditySweep?.type === 'BULLISH_SWEEP_SSL' && ind.smc?.liquiditySweep?.isConfirmed) ||
+      (triggeredTactic?.tacticId === 'TACTIC_04_TURTLE_SOUP' && action === 'LONG')
+    );
+    const hasConfirmedBslSweep = Boolean(
+      (ind.smc?.liquiditySweep?.type === 'BEARISH_SWEEP_BSL' && ind.smc?.liquiditySweep?.isConfirmed) ||
+      (triggeredTactic?.tacticId === 'TACTIC_04_TURTLE_SOUP' && action === 'SHORT')
+    );
+
+    if (triggeredTactic?.optimalStopLoss) {
+      if (action === 'LONG' && triggeredTactic.optimalStopLoss < entry) {
+        sl = Number(triggeredTactic.optimalStopLoss.toFixed(4));
+        slDist = entry - sl;
+        reasons.push(`🎯 TACTICAL SL: Anchored via ${triggeredTactic.tacticName} structure ($${sl.toFixed(4)})`);
+      } else if (action === 'SHORT' && triggeredTactic.optimalStopLoss > entry) {
+        sl = Number(triggeredTactic.optimalStopLoss.toFixed(4));
+        slDist = sl - entry;
+        reasons.push(`🎯 TACTICAL SL: Anchored via ${triggeredTactic.tacticName} structure ($${sl.toFixed(4)})`);
+      }
+    } else if (simPairDir?.reboundOpportunity?.isReboundActive) {
       // AI Rebound Sniper SL: Snug stop anchored right below/above sweep wick with minimum volatility floor
       const ro = simPairDir.reboundOpportunity;
       const dynamicBuffer = Math.max(entry * 0.003, atr * 0.5);
@@ -2244,24 +2294,26 @@ export class StandaloneTradingEngine {
       exit50CloseEnabled: Boolean(activeStrategy.layer5?.exit50CloseEnabled),
       gap30Price: gap30PriceVal,
       gap50Price: gap50PriceVal,
-      strategyName: isSmaRetestEntry
-        ? `Robust Island SMA Retest & 30% Dynamic Harvest Champion V3${isCustomPair ? ` (${symbol})` : ''}`
-        : (simPairDir?.reboundOpportunity?.isReboundActive
-          ? (simPairDir.reboundOpportunity.reboundSide === 'LONG' ? 'AI Institutional V-Rebound' : 'AI Blow-Off Top Reversal')
-          : (isSweepOrReboundEntry
-            ? (action === 'LONG' ? 'Liquidity Sweep V-Bounce' : 'Liquidity Sweep Blow-Off Reversal')
+      strategyName: triggeredTactic
+        ? `${activeStrategy.name} [${triggeredTactic.tacticName}]${isCustomPair ? ` (${symbol})` : ''}`
+        : (isSmaRetestEntry
+          ? `Robust Island SMA Retest & 30% Dynamic Harvest Champion V3${isCustomPair ? ` (${symbol})` : ''}`
+          : (simPairDir?.reboundOpportunity?.isReboundActive
+            ? (simPairDir.reboundOpportunity.reboundSide === 'LONG' ? 'AI Institutional V-Rebound' : 'AI Blow-Off Top Reversal')
             : (isCustomPair ? `${activeStrategy.name} (${symbol})` : activeStrategy.name))),
       strategyTags: [
-        ...(isSmaRetestEntry
-          ? ['SMA-Retest', 'Champion-V3', activeStrategy.id]
-          : (simPairDir?.reboundOpportunity?.isReboundActive
-            ? ['AI-Brain', 'Rebound', simPairDir.reboundOpportunity.sweepType || 'Reversal']
-            : (isSweepOrReboundEntry
-              ? ['Liquidity-Sweep', 'V-Bounce', activeStrategy.id]
+        ...(triggeredTactic
+          ? [triggeredTactic.tacticId, 'Champion-V3', activeStrategy.id]
+          : (isSmaRetestEntry
+            ? ['SMA-Retest', 'Champion-V3', activeStrategy.id]
+            : (simPairDir?.reboundOpportunity?.isReboundActive
+              ? ['AI-Brain', 'Rebound', simPairDir.reboundOpportunity.sweepType || 'Reversal']
               : [activeStrategy.id]))),
         ...(isCustomPair ? ['pair-override'] : [])
       ],
-      entryRationale: reasons.slice(0, 3).join(' · '),
+      entryRationale: triggeredTactic
+        ? `🎯 [${triggeredTactic.tacticName}] ${triggeredTactic.reasons.join(' · ')}`
+        : reasons.slice(0, 3).join(' · '),
       strategyAttribution: {
         strategyId: activeStrategy.id,
         strategyName: activeStrategy.name,
