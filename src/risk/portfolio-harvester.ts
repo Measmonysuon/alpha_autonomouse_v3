@@ -7,6 +7,12 @@ import { mcpClient } from '../mcp/client';
 import { logger } from '../utils/logger';
 import { getSimPairDirective } from '../strategy/manager';
 
+function roundAmberPrice(val: number, refPrice?: number): number {
+  const ref = Math.abs(refPrice && refPrice > 0 ? refPrice : val);
+  const decimals = ref >= 1000 ? 2 : ref >= 1 ? 4 : ref >= 0.05 ? 5 : ref >= 0.001 ? 6 : 8;
+  return Number(val.toFixed(decimals));
+}
+
 export interface DynamicVulnerabilityWeights {
   rsiOverextensionMax: number;          // default 25
   candlestickWickMax: number;           // default 25
@@ -349,48 +355,76 @@ export class PortfolioHarvester {
         continue;
       }
 
-      // ── Strategy-Adoptive Harvest Policy (SMA_DYNAMIC_GAP, CONFLUENCE_SCORE, VOLATILITY_ATR_TRAIL) ──
+      // ── Sim Lab Strategy-Driven Exit Policy (Zero-Compute Client) ──
+      // Client v3 reads the exit style, Tier 1/Tier 2 targets, ratios, and BE cushion directly from Sim Lab.
+      // Supports ANY active strategy seamlessly: SMA_DYNAMIC_GAP (Amber Band), FIXED_RR / DUAL_TP, CONFLUENCE_SCORE, VOLATILITY_ATR_TRAIL.
       const normSym = trade.symbol.toUpperCase().replace(/[-_/]/g, '');
+      const normSlash = trade.symbol.toUpperCase().replace(/[-_]/g, '/');
       let activeStrategyObj: any = null;
+      let simBundle: any = null;
+      let simPairDirAny: any = pairDir;
+      let simPairRolling: any = null;
       try {
         const { getActiveStrategy } = require('../strategy/manager');
+        const { getLastSyncedBundle, getPairRollingDirectives } = require('../pipeline/sim-consumer');
         activeStrategyObj = getActiveStrategy();
+        simBundle = getLastSyncedBundle();
+        simPairRolling = getPairRollingDirectives(trade.symbol);
+        if (!simPairDirAny) simPairDirAny = getSimPairDirective(trade.symbol);
       } catch {}
-      const harvestPolicy = (activeStratL5 as any)?.harvestPolicy || activeStrategyObj?.harvestPolicy;
-      const harvestStyle = harvestPolicy?.style || 'SMA_DYNAMIC_GAP';
 
-      const isTargetAsset = (activeStratL5 as any)?.targetAssets && (activeStratL5 as any).targetAssets.length > 0
-        ? (activeStratL5 as any).targetAssets.some((t: string) => normSym.includes(t.toUpperCase().replace(/[-_/]/g, '')))
-        : (normSym.includes('SOL') || normSym.includes('ETH'));
-      const isRobustHarvestTrade = Boolean(
-        trade.noFixedTp ||
-        trade.takeProfit === 0 ||
-        (isTargetAsset && activeStratL5?.noFixedTp) ||
-        (trade as any).strategyTags?.includes('Dynamic-Harvest30') ||
-        (trade as any).strategyTags?.includes('champion_confirmed_retest_harvest30') ||
-        trade.strategyName?.includes('Robust Island') ||
-        trade.strategyName?.includes('Liquidity Sweep') ||
-        (harvestStyle === 'SMA_DYNAMIC_GAP' && !trade.isManual)
+      const exitPolicy =
+        simBundle?.exitPolicy ||
+        simBundle?.strategy?.exitPolicy ||
+        (activeStratL5 as any)?.harvestPolicy ||
+        activeStrategyObj?.harvestPolicy;
+
+      const harvestStyle = String(
+        exitPolicy?.style ||
+        simPairDirAny?.exitMode ||
+        ((activeStratL5?.noFixedTp || activeStratL5?.exit50CloseEnabled || activeStrategyObj?.id === 'champion_confirmed_retest_harvest30')
+          ? 'SMA_DYNAMIC_GAP'
+          : (activeStratL5?.dualTakeProfit ? 'FIXED_RR' : 'SMA_DYNAMIC_GAP'))
       );
 
-      // Take Profit Harvest Gate: A trade MUST be strictly profitable before any Tier 1 or Tier 2 TP can be evaluated.
-      // Losing trades (pnlUsd <= 0 or price unfavorable vs entry) are governed exclusively by Soft SL and Hard SL!
+      const isFixedRrMode = !trade.isManual && (harvestStyle === 'FIXED_RR' || harvestStyle === 'FIXED_RR_SCALE');
+      const isAmberMode = !trade.isManual && !isFixedRrMode && harvestStyle !== 'CONFLUENCE_SCORE' && Boolean(
+        harvestStyle === 'SMA_DYNAMIC_GAP' ||
+        exitPolicy?.noFixedTp ||
+        trade.noFixedTp ||
+        trade.takeProfit === 0 ||
+        activeStratL5?.noFixedTp ||
+        activeStratL5?.exit50CloseEnabled ||
+        activeStratL5?.pureRobustIslandExit ||
+        activeStrategyObj?.id === 'champion_confirmed_retest_harvest30' ||
+        activeStrategyObj?.name?.includes('Robust Island') ||
+        trade.strategyName?.includes('Robust Island')
+      );
+
+      // Compatibility flag used below to bypass discretionary generic ATR closes when strategy manages exits purely
+      const isRobustHarvestTrade = isAmberMode || isFixedRrMode;
+
+      // Authoritative per-trade exit targets precomputed strictly by Sim Lab
+      const posTarget = simBundle?.positionExitTargets?.[trade.id] || simBundle?.positionExitTargets?.[normSlash];
+
+      // Take Profit Harvest Gate: Strictly profitable before Tier 1 or Tier 2 TP fires
       const isPriceProfitable = isLong ? (currentPrice > trade.entryPrice) : (currentPrice < trade.entryPrice);
       const isNetProfitable = pnlPct > 0.25 && pnlUsd > 0.05;
       const isEligibleForTakeProfit = isPriceProfitable && isNetProfitable;
 
-      // Branch 1: Confluence Score Decay Harvest Style
-      if (harvestStyle === 'CONFLUENCE_SCORE') {
+      // Mode A: Confluence Score Decay Harvest
+      if (harvestStyle === 'CONFLUENCE_SCORE' && !isAmberMode) {
         if (isEligibleForTakeProfit) {
-          const tier1Floor = harvestPolicy?.tier1ScoreThreshold ?? 60;
-          const tier2Floor = harvestPolicy?.tier2ScoreThreshold ?? 40;
-          const tier1Ratio = harvestPolicy?.tier1Ratio ?? 0.30;
+          const tier1Floor = exitPolicy?.tier1ScoreThreshold ?? 60;
+          const tier2Floor = exitPolicy?.tier2ScoreThreshold ?? 40;
+          const tier1Ratio = exitPolicy?.tier1Ratio ?? 0.30;
           const currentConfluence = (trade as any).confluenceScore ?? (trade.confidence || 75);
           if (currentConfluence <= tier1Floor && !trade.harvest30Done) {
             logger.info(`🌾 [CONFLUENCE SCORE HARVEST] ${trade.symbol} confluence score (${currentConfluence}) fell below Tier 1 floor (${tier1Floor}). Executing ${(tier1Ratio * 100).toFixed(0)}% partial close.`);
             tradeExecutor.execute30PercentHarvest(trade.symbol, tier1Ratio).catch((err: any) => {
               logger.error(`execute30PercentHarvest failed: ${err.message}`);
             });
+            continue;
           } else if (currentConfluence <= tier2Floor && trade.harvest30Done) {
             logger.info(`🎯 [CONFLUENCE SCORE FULL EXIT] ${trade.symbol} confluence score (${currentConfluence}) fell below Tier 2 floor (${tier2Floor}). Closing 100% remaining runner.`);
             tradeExecutor.execute50PercentTerminalClose(trade.symbol, currentPrice).catch((err: any) => {
@@ -399,9 +433,37 @@ export class PortfolioHarvester {
             continue;
           }
         }
-      } else {
-        // Branch 2: Robust Island Dynamic Amber Band Gap Harvest (Default: SMA_DYNAMIC_GAP)
-        if (isRobustHarvestTrade && currentPrice > 0) {
+      } else if (isFixedRrMode) {
+        // Mode B: Fixed R:R / Dual TP Strategy (targets received from Sim Lab / strategy config)
+        if (currentPrice > 0 && isEligibleForTakeProfit) {
+          const tp1 = posTarget?.tier1Price ?? (trade.takeProfit1 && trade.takeProfit1 > 0 ? trade.takeProfit1 : trade.takeProfit);
+          const tp2 = posTarget?.tier2Price ?? (trade.takeProfit2 && trade.takeProfit2 > 0 ? trade.takeProfit2 : undefined);
+          const partialRatio = posTarget?.tier1CloseRatio ?? exitPolicy?.tier1Ratio ?? (activeStratL5 as any)?.tp1CloseRatio ?? 0.50;
+          const isTp1Hit = Boolean(tp1 && tp1 > 0 && (isLong ? currentPrice >= tp1 : currentPrice <= tp1));
+          const isTp2Hit = Boolean(tp2 && tp2 > 0 && (isLong ? currentPrice >= tp2 : currentPrice <= tp2));
+          const isTier1OnCooldown = (Date.now() - (this.lastTier1HarvestTime.get(normSym) || 0)) < 900_000;
+
+          if (isTp1Hit && !trade.harvest30Done && !isTier1OnCooldown) {
+            const beBuffer = exitPolicy?.beLockBufferPct ?? 0.003;
+            logger.info(`🌾 [FIXED R:R TP1 HARVEST] ${trade.symbol} ${trade.action} mark ($${currentPrice}) reached Sim Lab TP1 ($${tp1}). Closing ${(partialRatio * 100).toFixed(0)}% & locking BE.`);
+            this.lastTier1HarvestTime.set(normSym, Date.now());
+            tradeExecutor.execute30PercentHarvest(trade.symbol, partialRatio, beBuffer).catch((err: any) => {
+              logger.error(`execute30PercentHarvest failed: ${err.message}`);
+            });
+            continue;
+          }
+          if (isTp2Hit && (trade.harvest30Done || partialRatio >= 0.99)) {
+            logger.info(`🎯 [FIXED R:R TP2 FULL CLOSE] ${trade.symbol} ${trade.action} mark ($${currentPrice}) reached Sim Lab TP2 ($${tp2}). Closing remaining position.`);
+            tradeExecutor.execute50PercentTerminalClose(trade.symbol, currentPrice).catch((err: any) => {
+              logger.error(`execute50PercentTerminalClose failed: ${err.message}`);
+            });
+            continue;
+          }
+        }
+      } else if (isAmberMode) {
+        // Mode C: Zero-Compute Amber Band Reversal Corridor (All Pairs, LONG & SHORT)
+        // Tier 1 (gap30) and Tier 2 (gap50) values are received directly from Sim Lab (no local client math).
+        if (currentPrice > 0) {
           if (!trade.peakPrice) trade.peakPrice = trade.entryPrice;
           if (isLong) {
             if (currentPrice > trade.peakPrice) trade.peakPrice = currentPrice;
@@ -409,104 +471,77 @@ export class PortfolioHarvester {
             if (currentPrice < trade.peakPrice) trade.peakPrice = currentPrice;
           }
 
-          const minExpansionPct = (activeStratL5 as any)?.minExpansionPct ?? harvestPolicy?.minExpansionPct ?? 0.0050;
+          const minExpansionPct = exitPolicy?.minExpansionPct ?? (activeStratL5 as any)?.minExpansionPct ?? 0.0050;
           const hadSubstantialProfit = isLong
             ? (trade.peakPrice >= trade.entryPrice * (1 + minExpansionPct))
             : (trade.peakPrice <= trade.entryPrice * (1 - minExpansionPct));
 
-          let gap30 = trade.gap30Price;
-          let gap50 = trade.gap50Price;
-
-          // Candidate validator: must be within 8% of entry AND in profitable direction
-          const isCandidateSensible = (cand: number | undefined | null) => {
-            if (!cand || cand <= 0) return false;
-            if (Math.abs(cand - trade.entryPrice) / trade.entryPrice > 0.08) return false;
-            return isLong ? (cand > trade.entryPrice * 1.002) : (cand < trade.entryPrice * 0.998);
+          // Validate Sim Lab's directional Amber Band corridor:
+          //   LONG:  gap30 >= gap50 > entry * 1.002 (drop from peak hits gap30 first, then gap50)
+          //   SHORT: gap30 <= gap50 < entry * 0.998 (bounce from trough hits gap30 first, then gap50)
+          const isValidAmberPair = (c30: number | undefined | null, c50: number | undefined | null): boolean => {
+            if (!c30 || !c50 || !Number.isFinite(c30) || !Number.isFinite(c50) || c30 <= 0 || c50 <= 0) return false;
+            if (Math.abs(c30 - currentPrice) / currentPrice > 0.35 || Math.abs(c50 - currentPrice) / currentPrice > 0.35) return false;
+            return isLong
+              ? (c30 > trade.entryPrice * 1.002 && c50 > trade.entryPrice * 1.002 && c30 >= c50)
+              : (c30 < trade.entryPrice * 0.998 && c50 < trade.entryPrice * 0.998 && c30 <= c50);
           };
 
-          // If current stored gap values are corrupted, missing, or inverted, re-calculate them
-          if (!isCandidateSensible(gap30) || !isCandidateSensible(gap50)) {
-            gap30 = undefined;
-            gap50 = undefined;
+          let gap30: number | undefined;
+          let gap50: number | undefined;
 
-            try {
-              const { getPairRollingDirectives } = require('../pipeline/sim-consumer');
-              const pairRolling = getPairRollingDirectives(trade.symbol);
-              if (pairRolling?.currentFastSma && pairRolling?.currentSlowSma) {
-                const innerSma = pairRolling.exit3FastSma ?? pairRolling.currentFastSma;
-                const longerSma = pairRolling.exit3SlowSma ?? pairRolling.currentSlowSma;
-                const lambda30 = (activeStratL5 as any)?.dynamicGapLambda ?? harvestPolicy?.dynamicGapLambda ?? 0.30;
-                const lambda50 = (activeStratL5 as any)?.dynamicGapExitLambda ?? harvestPolicy?.dynamicGapExitLambda ?? 0.50;
-                const cand30 = pairRolling.gap30Price ?? Number(((1 - lambda30) * innerSma + lambda30 * longerSma).toFixed(4));
-                const cand50 = pairRolling.gap50Price ?? Number(((1 - lambda50) * innerSma + lambda50 * longerSma).toFixed(4));
-                if (isCandidateSensible(cand30) && isCandidateSensible(cand50)) {
-                  gap30 = cand30;
-                  gap50 = cand50;
-                }
-              }
-            } catch {}
-
-            // Fallback to local indicators from standaloneEngine if Sim Lab pairRolling is not active
-            if (!gap30 || !gap50) {
-              try {
-                const { standaloneEngine } = require('../engine/standalone-engine');
-                const localInd = standaloneEngine.getLatestIndicators(trade.symbol);
-                if (localInd?.smaFast && localInd?.smaSlow) {
-                  const innerSma = localInd.smaFast;
-                  const longerSma = localInd.smaSlow;
-                  const lambda30 = (activeStratL5 as any)?.dynamicGapLambda ?? harvestPolicy?.dynamicGapLambda ?? 0.30;
-                  const lambda50 = (activeStratL5 as any)?.dynamicGapExitLambda ?? harvestPolicy?.dynamicGapExitLambda ?? 0.50;
-                  const cand30 = Number(((1 - lambda30) * innerSma + lambda30 * longerSma).toFixed(4));
-                  const cand50 = Number(((1 - lambda50) * innerSma + lambda50 * longerSma).toFixed(4));
-                  if (isCandidateSensible(cand30) && isCandidateSensible(cand50)) {
-                    gap30 = cand30;
-                    gap50 = cand50;
-                  }
-                }
-              } catch {}
+          // 1. Primary: Per-position authoritative targets computed by Sim Lab
+          if (posTarget && posTarget.exitMode === 'SMA_DYNAMIC_GAP') {
+            const p30 = posTarget.gap30Price ?? posTarget.tier1Price;
+            const p50 = posTarget.gap50Price ?? posTarget.tier2Price;
+            if (isValidAmberPair(p30, p50)) {
+              gap30 = p30;
+              gap50 = p50;
             }
+          }
 
-            // Dynamic ATR expansion anchor calibrated strictly around entry price
-            if (!gap30 || !gap50) {
-              const atrSpread = (trade.atr && trade.atr > 0) ? trade.atr : (trade.entryPrice * 0.012);
-              gap30 = isLong ? Number((trade.entryPrice + atrSpread * 1.35).toFixed(4)) : Number((trade.entryPrice - atrSpread * 1.35).toFixed(4));
-              gap50 = isLong ? Number((trade.entryPrice + atrSpread * 2.35).toFixed(4)) : Number((trade.entryPrice - atrSpread * 2.35).toFixed(4));
+          // 2. Secondary: Sim Lab pair rolling SMA Amber Band (L30/L50) directly
+          if (!gap30 || !gap50) {
+            const r30 = simPairRolling?.exit3Target30 ?? simPairDirAny?.gap30Price;
+            const r50 = simPairRolling?.exit3Target50 ?? simPairDirAny?.gap50Price;
+            if (isValidAmberPair(r30, r50)) {
+              gap30 = r30;
+              gap50 = r50;
             }
+          }
 
+          if (trade.gap30Price !== gap30 || trade.gap50Price !== gap50) {
             trade.gap30Price = gap30;
             trade.gap50Price = gap50;
             tradeExecutor.saveTrades();
           }
 
           if (gap30 && gap50 && isEligibleForTakeProfit) {
-            // Tier 1 Harvest: Price must expand into profit first, then pull back to test the Gap SMA Level (Retest Harvest)
-            const isGap30InProfit = isLong ? (gap30 > trade.entryPrice * 1.002) : (gap30 < trade.entryPrice * 0.998);
-            const isTier1Reached = isGap30InProfit && (isLong
+            const isTier1Reached = isLong
               ? (trade.peakPrice > gap30 && currentPrice <= gap30)
-              : (trade.peakPrice < gap30 && currentPrice >= gap30));
+              : (trade.peakPrice < gap30 && currentPrice >= gap30);
             const isTier1OnCooldown = (Date.now() - (this.lastTier1HarvestTime.get(normSym) || 0)) < 900_000;
 
             if (isTier1Reached && hadSubstantialProfit && !trade.harvest30Done && !isTier1OnCooldown) {
-              const partialRatio = (activeStratL5 as any)?.tp1CloseRatio ?? harvestPolicy?.tier1Ratio ?? 0.30;
+              const partialRatio = posTarget?.tier1CloseRatio ?? exitPolicy?.tier1Ratio ?? (activeStratL5 as any)?.tp1CloseRatio ?? 0.30;
+              const beBuffer = exitPolicy?.beLockBufferPct ?? 0.003;
               logger.info(
-                `🌾 [ROBUST ISLAND TIER 1 HARVEST] ${trade.symbol} mark ($${currentPrice.toFixed(4)}) pulled back to Gap Level ($${gap30.toFixed(4)}) after peak $${trade.peakPrice.toFixed(4)}. Executing ${(partialRatio * 100).toFixed(0)}% partial close & locking BE+0.30%!`,
+                `🌾 [AMBER BAND TIER 1 HARVEST] ${trade.symbol} ${trade.action} mark ($${currentPrice}) touched Sim Lab L30 ($${gap30}) from peak $${trade.peakPrice}. Executing ${(partialRatio * 100).toFixed(0)}% partial close & locking BE!`,
               );
-              trade.harvest30Done = true;
               this.lastTier1HarvestTime.set(normSym, Date.now());
-              tradeExecutor.execute30PercentHarvest(trade.symbol, partialRatio).catch((err: any) => {
+              tradeExecutor.execute30PercentHarvest(trade.symbol, partialRatio, beBuffer).catch((err: any) => {
                 logger.error(`execute30PercentHarvest failed: ${err.message}`);
               });
+              continue;
             }
 
-            // Tier 2 Full Take Profit Close: Price pulled back to Midpoint SMA retest after Tier 1 bank
-            const isGap50InProfit = isLong ? (gap50 > trade.entryPrice * 1.002) : (gap50 < trade.entryPrice * 0.998);
-            const isTier2Reached = isGap50InProfit && (isLong
+            const isTier2Reached = isLong
               ? (trade.peakPrice > gap50 && currentPrice <= gap50)
-              : (trade.peakPrice < gap50 && currentPrice >= gap50));
+              : (trade.peakPrice < gap50 && currentPrice >= gap50);
 
             if (isTier2Reached && trade.harvest30Done) {
               logger.info(
-                `🎯 [ROBUST ISLAND TIER 2 FULL CLOSE] ${trade.symbol} mark ($${currentPrice.toFixed(4)}) pulled back to Gap Midpoint ($${gap50.toFixed(4)}) after peak $${trade.peakPrice.toFixed(4)} and cash bank. Executing 100% Full Take Profit Close!`,
+                `🎯 [AMBER BAND TIER 2 FULL CLOSE] ${trade.symbol} ${trade.action} mark ($${currentPrice}) touched Sim Lab L50 ($${gap50}) from peak $${trade.peakPrice}. Executing 100% DYNAMIC_ISLAND_50%_TOUCH close!`,
               );
               tradeExecutor.execute50PercentTerminalClose(trade.symbol, currentPrice).catch((err: any) => {
                 logger.error(`execute50PercentTerminalClose failed: ${err.message}`);
@@ -552,25 +587,26 @@ export class PortfolioHarvester {
 
       if (this.config.enabled && isBreakawayConfirmed && (riskRMultiple >= targetR || pnlPct >= (this.config.minHarvestPct || 1.5))) {
         const feeBuffer = feeBufferPct / 100;
-        const breakevenFloor = Number((isLong
+        const breakevenFloor = roundAmberPrice(isLong
           ? trade.entryPrice * (1 + feeBuffer)
-          : trade.entryPrice * (1 - feeBuffer)).toFixed(4));
+          : trade.entryPrice * (1 - feeBuffer), trade.entryPrice);
+        const eps = Math.max(1e-8, breakevenFloor * 0.0001);
 
-        if (isLong && trade.stopLoss < breakevenFloor - 0.0001 && breakevenFloor < currentPrice) {
+        if (isLong && trade.stopLoss < breakevenFloor - eps && breakevenFloor < currentPrice) {
           trade.stopLoss = breakevenFloor;
           trade.softRatchetPrice = breakevenFloor;
           trade.breakevenMoved = true;
           breakevenLocked = true;
           tradeExecutor.saveTrades();
           logger.info(`🛡️ [DYNAMIC SL RATCHET] ${trade.symbol} LONG soft stop loss locked at breakeven ($${trade.stopLoss}) [${riskRMultiple.toFixed(2)}R vs target ${targetR}R / +${pnlPct.toFixed(2)}%] (Soft SL on-system, On-Chain Hard SL remains $${trade.hardStopLoss})`);
-        } else if (!isLong && (trade.stopLoss === 0 || trade.stopLoss > breakevenFloor + 0.0001) && breakevenFloor > currentPrice) {
+        } else if (!isLong && (trade.stopLoss === 0 || trade.stopLoss > breakevenFloor + eps) && breakevenFloor > currentPrice) {
           trade.stopLoss = breakevenFloor;
           trade.softRatchetPrice = breakevenFloor;
           trade.breakevenMoved = true;
           breakevenLocked = true;
           tradeExecutor.saveTrades();
           logger.info(`🛡️ [DYNAMIC SL RATCHET] ${trade.symbol} SHORT soft stop loss locked at breakeven ($${trade.stopLoss}) [${riskRMultiple.toFixed(2)}R vs target ${targetR}R / +${pnlPct.toFixed(2)}%] (Soft SL on-system, On-Chain Hard SL remains $${trade.hardStopLoss})`);
-        } else if (isLong ? trade.stopLoss >= breakevenFloor - 0.0001 : trade.stopLoss <= breakevenFloor + 0.0001) {
+        } else if (isLong ? trade.stopLoss >= breakevenFloor - eps : (trade.stopLoss > 0 && trade.stopLoss <= breakevenFloor + eps)) {
           trade.breakevenMoved = true;
           breakevenLocked = true;
         }

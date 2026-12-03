@@ -63,6 +63,8 @@ export const GEMINI_MODEL_CASCADE = [
 let cachedHighestOperationalModel: string | null = null;
 let lastModelDiscoveryAt = 0;
 const MODEL_DISCOVERY_TTL_MS = 5 * 60 * 1000; // 5-minute TTL before re-probing top tiers
+let geminiRateLimitedUntil = 0;
+const GEMINI_429_BACKOFF_MS = 2 * 60 * 1000; // 2-minute fast-fail cooldown on HTTP 429
 
 export class LocalAIBrain {
   private activeProvider: string;
@@ -175,21 +177,31 @@ export class LocalAIBrain {
       };
     }
 
-    // A3. ByKaranteli VPIN Order Flow Toxicity VETO
-    if (bkDirectives?.isToxicFlow) {
-      const reason = `🛑 High VPIN Order Flow Toxicity (${bkDirectives.vpinToxicity.toFixed(4)}): Adverse selection warning. Smart money dumping into retail limit bids.`;
-      riskGuard.triggerL4TrapCoolOff(signal.symbol, action, 'VPIN_ORDER_FLOW_TOXICITY', reason, 15);
-      return {
-        confirmed: false,
-        confidenceScore: 20,
-        action: 'HOLD',
-        sentiment: 'NEUTRAL',
-        reasoning: `🛡️ AI Shield VETO: ${reason}`,
-        provider: 'bykaranteli_vpin_shield',
-        role,
-        riskFlags: ['VPIN_ORDER_FLOW_TOXICITY'],
-        trapCategory: 'VPIN_ORDER_FLOW_TOXICITY',
-      };
+    // A3. ByKaranteli + Multi-Venue Backup VPIN Order Flow Toxicity VETO (Direction-Aware)
+    const vpinVal = Number(bkDirectives?.vpinToxicity ?? orderflow?.vpinToxicity ?? 0);
+    if (bkDirectives?.isToxicFlow || vpinVal >= 0.35) {
+      const cvdTrend = String(orderflow?.cvdTrend || '').toUpperCase();
+      const buyRatio = typeof orderflow?.takerBuyRatio === 'number' ? orderflow.takerBuyRatio : 0.5;
+      const isExtremeChaos = vpinVal >= 0.45;
+      const isAdverseToLong = action === 'LONG' && (cvdTrend === 'SELL' || cvdTrend === 'STRONG_SELL' || buyRatio < 0.47);
+      const isAdverseToShort = action === 'SHORT' && (cvdTrend === 'BUY' || cvdTrend === 'STRONG_BUY' || buyRatio > 0.53);
+
+      if (isExtremeChaos || isAdverseToLong || isAdverseToShort || (!cvdTrend && buyRatio === 0.5)) {
+        const srcTag = bkDirectives?.isToxicFlow ? 'ByKaranteli+MultiVenue' : 'MultiVenue Backup';
+        const reason = `🛑 High VPIN Order Flow Toxicity (${vpinVal.toFixed(4)} via ${srcTag}): Adverse selection warning (${action} vs ${cvdTrend || 'TOXIC'} flow, BuyRatio=${(buyRatio * 100).toFixed(0)}%).`;
+        riskGuard.triggerL4TrapCoolOff(signal.symbol, action, 'VPIN_ORDER_FLOW_TOXICITY', reason, 15);
+        return {
+          confirmed: false,
+          confidenceScore: 20,
+          action: 'HOLD',
+          sentiment: 'NEUTRAL',
+          reasoning: `🛡️ AI Shield VETO: ${reason}`,
+          provider: 'bykaranteli_vpin_shield',
+          role,
+          riskFlags: ['VPIN_ORDER_FLOW_TOXICITY'],
+          trapCategory: 'VPIN_ORDER_FLOW_TOXICITY',
+        };
+      }
     }
 
     // A4. Multi-Venue Downward Flush Runaway VETO (Master Data Hub Primary, ByKaranteli Secondary)
@@ -258,8 +270,41 @@ export class LocalAIBrain {
       }
     }
 
+    // D0. RSI Exhaustion Shield (prevents shorting oversold bounces & chasing overbought tops)
+    if (action === 'SHORT' && signal.indicators.rsi14 > 0 && signal.indicators.rsi14 < 38) {
+      const reason = `15m RSI ${signal.indicators.rsi14.toFixed(1)} < 38 oversold floor — shorting into bounce zone vetoed.`;
+      riskGuard.triggerL4TrapCoolOff(signal.symbol, 'SHORT', 'EXHAUSTION_RSI_SHORT', reason, 15);
+      return {
+        confirmed: false,
+        confidenceScore: 35,
+        action: 'HOLD',
+        sentiment: 'BULLISH',
+        reasoning: `🛡️ AI Shield VETO (EXHAUSTION_RSI_SHORT): ${reason}`,
+        provider: 'simlab_ai_shield',
+        role,
+        riskFlags: ['EXHAUSTION_RSI_SHORT'],
+        trapCategory: 'EXHAUSTION_RSI_SHORT',
+      };
+    }
+    if (action === 'LONG' && signal.indicators.rsi14 > 74) {
+      const reason = `15m RSI ${signal.indicators.rsi14.toFixed(1)} > 74 overbought ceiling — chasing stretched top vetoed.`;
+      riskGuard.triggerL4TrapCoolOff(signal.symbol, 'LONG', 'EXHAUSTION_RSI_LONG', reason, 15);
+      return {
+        confirmed: false,
+        confidenceScore: 35,
+        action: 'HOLD',
+        sentiment: 'BEARISH',
+        reasoning: `🛡️ AI Shield VETO (EXHAUSTION_RSI_LONG): ${reason}`,
+        provider: 'simlab_ai_shield',
+        role,
+        riskFlags: ['EXHAUSTION_RSI_LONG'],
+        trapCategory: 'EXHAUSTION_RSI_LONG',
+      };
+    }
+
     // D. Sim Lab Rejection Wick Trap (bull/bear pin bar traps)
-    const wickTol = simDir?.upperWickThresholdPct || directives?.bullTrapUpperWickPct || 45;
+    const rawWickTol = simDir?.upperWickThresholdPct || directives?.bullTrapUpperWickPct || 35;
+    const wickTol = action === 'LONG' ? Math.min(35, rawWickTol) : Math.min(45, rawWickTol);
     if (action === 'LONG' && signal.indicators.upperWickPct > wickTol) {
       const reason = `Upper rejection wick ${signal.indicators.upperWickPct.toFixed(1)}% > ${wickTol}% tolerance indicates overhead supply / bull trap.`;
       riskGuard.triggerL4TrapCoolOff(signal.symbol, 'LONG', 'BULL_TRAP', reason, 15);
@@ -479,7 +524,7 @@ export class LocalAIBrain {
     if (!apiKey || apiKey.startsWith('your_')) {
       throw new Error('Missing HuggingFace API Token (hf_...)');
     }
-    const model = customModel || aiSettings.model || 'meta-llama/Llama-3.3-70B-Instruct';
+    const model = customModel || aiSettings.model || 'deepseek-ai/DeepSeek-V4-Flash:cheapest';
     const prompt = this.buildPrompt(signal, role, directives);
     let response;
     try {
@@ -578,15 +623,22 @@ export class LocalAIBrain {
       modelCandidates.unshift(configuredModel);
     }
 
+    if (Date.now() < geminiRateLimitedUntil) {
+      throw new Error('Gemini 429 rate-limit cooldown active — fast-failing to Second Tier');
+    }
+
     let response: any = null;
     let lastErr: any = null;
+    let rateLimited = false;
     for (const mod of modelCandidates) {
       for (const key of keyCandidates) {
-        const urls = [
-          `https://aiplatform.googleapis.com/v1/projects/${projectId}/locations/global/publishers/google/models/${mod}:generateContent?key=${key}`,
-          `https://aiplatform.googleapis.com/v1/projects/${projectId}/locations/us-central1/publishers/google/models/${mod}:generateContent?key=${key}`,
-          `https://generativelanguage.googleapis.com/v1beta/models/${mod}:generateContent?key=${key}`,
-        ];
+        const urls = key.startsWith('AIza')
+          ? [`https://generativelanguage.googleapis.com/v1beta/models/${mod}:generateContent?key=${key}`]
+          : [
+              `https://aiplatform.googleapis.com/v1/projects/${projectId}/locations/global/publishers/google/models/${mod}:generateContent?key=${key}`,
+              `https://aiplatform.googleapis.com/v1/projects/${projectId}/locations/us-central1/publishers/google/models/${mod}:generateContent?key=${key}`,
+              `https://generativelanguage.googleapis.com/v1beta/models/${mod}:generateContent?key=${key}`,
+            ];
         for (const url of urls) {
           try {
             response = await axios.post(
@@ -598,7 +650,7 @@ export class LocalAIBrain {
                   temperature: 0.2,
                 },
               },
-              { timeout: 8000 },
+              { timeout: 5000 },
             );
             if (response?.data?.candidates?.[0]?.content?.parts?.[0]?.text) {
               if (cachedHighestOperationalModel !== mod) {
@@ -610,11 +662,19 @@ export class LocalAIBrain {
             }
           } catch (err: any) {
             lastErr = err;
+            if (err?.response?.status === 429) {
+              rateLimited = true;
+              break; // Move on immediately instead of hammering same 429 key
+            }
           }
         }
         if (response?.data?.candidates?.[0]?.content?.parts?.[0]?.text) break;
       }
       if (response?.data?.candidates?.[0]?.content?.parts?.[0]?.text) break;
+      if (rateLimited) {
+        geminiRateLimitedUntil = Date.now() + GEMINI_429_BACKOFF_MS;
+        break; // Fast-fail to Second Tier (Ollama + HF Pro Bridge)
+      }
     }
 
     const text = response?.data?.candidates?.[0]?.content?.parts?.[0]?.text;
@@ -1577,6 +1637,7 @@ When the user asks questions about the market, specific tokens (like SUI or BTC)
     const fastSma = ind.smaFast != null ? ind.smaFast : (ind.ema9 != null ? ind.ema9.toFixed(4) : 'N/A');
     const slowSma = ind.smaSlow != null ? ind.smaSlow : (ind.ema21 != null ? ind.ema21.toFixed(4) : 'N/A');
     const rsi = ind.rsi14 != null ? ind.rsi14.toFixed(2) : 'N/A';
+    const adxVal = ind.adx14 != null ? Number(ind.adx14).toFixed(1) : 'N/A';
     const atr = ind.atr14 != null ? ind.atr14.toFixed(4) : 'N/A';
     const upWick = ind.upperWickPct != null ? `${ind.upperWickPct.toFixed(1)}%` : '0%';
     const lowWick = ind.lowerWickPct != null ? `${ind.lowerWickPct.toFixed(1)}%` : '0%';
@@ -1586,6 +1647,8 @@ When the user asks questions about the market, specific tokens (like SUI or BTC)
     const simDir = getSimPairDirective(signal.symbol);
     const of = simDir?.orderflow;
     const bundle = getLastSyncedBundle();
+    const adxGateVal = (simDir as any)?.adxGate != null ? Number((simDir as any).adxGate).toFixed(1) : '22.0';
+    const erVal = (simDir as any)?.efficiencyRatio != null ? Number((simDir as any).efficiencyRatio).toFixed(2) : 'N/A';
 
     const orderflowText = of ? `
 SIM LAB SYNCHRONIZED ORDERFLOW:
@@ -1599,6 +1662,7 @@ SIM LAB SYNCHRONIZED ORDERFLOW:
     const macroText = bundle?.macro ? `
 SIM LAB MACRO WORLD-STATE:
 - Macro Regime: ${directives?.regime || bundle.macro.regime || 'Normal'}
+- Trend ADX(14): ${adxVal} (Dynamic Gate: ${adxGateVal}, Efficiency Ratio: ${erVal})
 - Market Bias: ${bundle.macro.marketBias || 'NEUTRAL'}
 - High-Impact USD News: ${bundle.macro.nearestNewsTitle ? `"${bundle.macro.nearestNewsTitle}" in ${bundle.macro.nearestNewsMinutes}m` : 'CLEAR (No events in next 30m)'}
 ` : '';

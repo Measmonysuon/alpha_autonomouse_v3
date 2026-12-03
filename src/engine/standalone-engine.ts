@@ -983,9 +983,19 @@ export async function fetchPublicKlines(symbol: string, interval = '15m', limit 
 export class StandaloneTradingEngine {
   private directives: StrategyDirectives = { ...DEFAULT_STANDALONE_DIRECTIVES };
   private lastIndicatorsMap: Map<string, TechnicalIndicators> = new Map();
+  private rawCandlesMap: Map<string, KlineBar[]> = new Map();
 
   constructor() {
     logger.info(`🏛️  [ENGINE] Standalone Local Engine initialized (${this.directives.activeStrategy})`);
+  }
+
+  public getRawCandles(symbol: string): KlineBar[] | undefined {
+    const sym = symbol.replace('-', '/').toUpperCase();
+    return this.rawCandlesMap.get(sym) || this.rawCandlesMap.get(symbol);
+  }
+
+  public getAllRawCandlesMap(): Map<string, KlineBar[]> {
+    return this.rawCandlesMap;
   }
 
   public getLatestIndicators(symbol: string): TechnicalIndicators | undefined {
@@ -1035,7 +1045,7 @@ export class StandaloneTradingEngine {
   public computeIndicators(
     klines: KlineBar[],
     klines1h?: KlineBar[],
-    dynamicSmaParams?: { fast?: number; slow?: number; symbol?: string }
+    dynamicSmaParams?: { fast?: number; slow?: number; currentFastSma?: number; currentSlowSma?: number; symbol?: string }
   ): TechnicalIndicators | null {
     if (!klines || klines.length < 30) return null;
 
@@ -1057,7 +1067,7 @@ export class StandaloneTradingEngine {
     const rsi14 = rsiSeries[lastIdx];
     const atr14 = atrSeries[lastIdx] || (highs[lastIdx] - lows[lastIdx]);
 
-    // ── Dynamic Rolling-Window Top Parameter Sovereign SMA calculation ───────────────────
+    // ── Zero-Compute Priority: Receive authoritative SMA periods & values directly from Sim Lab ──
     const pairProfile = getDynamicSmaPeriodsForSymbol(dynamicSmaParams?.symbol || '');
     const fastPeriod = dynamicSmaParams?.fast || pairProfile.fast;
     const slowPeriod = dynamicSmaParams?.slow || pairProfile.slow;
@@ -1066,9 +1076,20 @@ export class StandaloneTradingEngine {
     const smaSlowSeries = calculateSMA(closes, Math.min(slowPeriod, closes.length));
     const sma200Series = closes.length >= 200 ? calculateSMA(closes, 200) : [];
 
-    const decimals = currentPrice < 0.1 ? 6 : currentPrice < 1.0 ? 4 : 2;
-    const smaFast = Number(smaFastSeries[lastIdx].toFixed(decimals));
-    const smaSlow = Number(smaSlowSeries[lastIdx].toFixed(decimals));
+    const decimals = currentPrice >= 1000 ? 2 : currentPrice >= 1 ? 4 : currentPrice >= 0.05 ? 5 : currentPrice >= 0.001 ? 6 : 8;
+    const hasValidSimSma = Boolean(
+      dynamicSmaParams?.currentFastSma && dynamicSmaParams?.currentSlowSma &&
+      dynamicSmaParams.currentFastSma > 0 && dynamicSmaParams.currentSlowSma > 0 &&
+      currentPrice > 0 &&
+      Math.abs(dynamicSmaParams.currentFastSma - currentPrice) / currentPrice <= 0.35 &&
+      Math.abs(dynamicSmaParams.currentSlowSma - currentPrice) / currentPrice <= 0.35
+    );
+    const smaFast = hasValidSimSma
+      ? Number(dynamicSmaParams!.currentFastSma!.toFixed(decimals))
+      : Number(smaFastSeries[lastIdx].toFixed(decimals));
+    const smaSlow = hasValidSimSma
+      ? Number(dynamicSmaParams!.currentSlowSma!.toFixed(decimals))
+      : Number(smaSlowSeries[lastIdx].toFixed(decimals));
     const smaFastPrev = Number(smaFastSeries[prevIdx].toFixed(decimals));
     const smaSlowPrev = Number(smaSlowSeries[prevIdx].toFixed(decimals));
     const sma200 = sma200Series.length > 0 ? Number(sma200Series[lastIdx].toFixed(decimals)) : (smaSlow * 0.98);
@@ -1228,13 +1249,28 @@ export class StandaloneTradingEngine {
       pairRolling = getPairRollingDirectives(symbol);
     } catch {}
 
-    const pairProfile = getDynamicSmaPeriodsForSymbol(symbol);
+    const normSymKey = symbol.replace('-', '/').toUpperCase();
+    if (klines && klines.length > 0) {
+      this.rawCandlesMap.set(normSymKey, klines.slice(-120));
+    }
+
+    let simPairDirEarly: any = undefined;
+    try { simPairDirEarly = getSimPairDirective(symbol); } catch {}
+
+    const simFastSmaVal = (pairRolling?.exit3FastSma ?? pairRolling?.currentFastSma ?? simPairDirEarly?.exit3FastSma ?? simPairDirEarly?.currentFastSma) || undefined;
+    const simSlowSmaVal = (pairRolling?.exit3SlowSma ?? pairRolling?.currentSlowSma ?? simPairDirEarly?.exit3SlowSma ?? simPairDirEarly?.currentSlowSma) || undefined;
     const dynamicSmaParams = {
-      fast: pairRolling?.fastPeriod || pairProfile.fast,
-      slow: pairRolling?.slowPeriod || pairProfile.slow,
+      fast: pairRolling?.fastPeriod ?? simPairDirEarly?.fastPeriod,
+      slow: pairRolling?.slowPeriod ?? simPairDirEarly?.slowPeriod,
+      currentFastSma: simFastSmaVal,
+      currentSlowSma: simSlowSmaVal,
       symbol,
     };
     const ind = this.computeIndicators(klines, klines1h, dynamicSmaParams);
+    if (ind) {
+      this.lastIndicatorsMap.set(symbol.replace('-', '/').toUpperCase(), ind);
+      this.lastIndicatorsMap.set(symbol, ind);
+    }
     const activeStrategy: StrategyConfig = getStrategyForPair(symbol);
     const pairOverrides = getPairOverrides(symbol);
     let simPairDir = getSimPairDirective(symbol);
@@ -1730,27 +1766,36 @@ export class StandaloneTradingEngine {
       }
     }
 
-    const tp1 = action === 'LONG' ? entry + tp1Dist : entry - tp1Dist;
-    takeProfit1 = Number(tp1.toFixed(4));
+    const bundleExitPolicy = (getLastSyncedBundle() as any)?.exitPolicy || (activeStrategy.layer5 as any)?.harvestPolicy || (activeStrategy as any).harvestPolicy;
+    const tp1R = bundleExitPolicy?.tp1R ?? (activeStrategy.layer5 as any)?.dynamicTakeProfit1R;
+    const tp2R = bundleExitPolicy?.tp2R ?? (activeStrategy.layer5 as any)?.dynamicTakeProfit2R ?? targetMinRR * 1.8;
 
-    // Extended Runner (TP2) for macro breakout continuation
-    let runnerRR = Math.max(2.5, targetMinRR * 1.8);
-    if (ind.adx14 >= 28 && ind.rvol >= 1.2) runnerRR = Math.max(runnerRR, 3.5);
+    const effectiveTp1Dist = (typeof tp1R === 'number' && tp1R > 0) ? (slDist * tp1R) : tp1Dist;
+    const tp1 = action === 'LONG' ? entry + effectiveTp1Dist : entry - effectiveTp1Dist;
+    takeProfit1 = Number(tp1.toFixed(entry >= 1000 ? 2 : entry >= 1 ? 4 : entry >= 0.05 ? 5 : 6));
+
+    // Extended Runner (TP2) for fixed R:R or macro breakout strategies
+    let runnerRR = (typeof tp2R === 'number' && tp2R > 0) ? tp2R : Math.max(2.5, targetMinRR * 1.8);
+    if (bundleExitPolicy?.style !== 'FIXED_RR' && ind.adx14 >= 28 && ind.rvol >= 1.2) runnerRR = Math.max(runnerRR, 3.5);
     const tp2 = action === 'LONG' ? entry + (slDist * runnerRR) : entry - (slDist * runnerRR);
-    takeProfit2 = Number(tp2.toFixed(4));
+    takeProfit2 = Number(tp2.toFixed(entry >= 1000 ? 2 : entry >= 1 ? 4 : entry >= 0.05 ? 5 : 6));
 
     // Primary takeProfit armed on-chain is TP1 to ensure guaranteed execution on first swing!
     tp = takeProfit1;
     isDualTp = true;
-    rrRatio = Number((tp1Dist / (slDist || 1)).toFixed(2));
+    rrRatio = Number((effectiveTp1Dist / (slDist || 1)).toFixed(2));
 
-    const isNoFixedTp = Boolean(
+    const exitStyle = bundleExitPolicy?.style || (simPairDir as any)?.exitMode;
+    const isFixedRrOverride = exitStyle === 'FIXED_RR' || exitStyle === 'FIXED_RR_SCALE';
+    const isNoFixedTp = !isFixedRrOverride && Boolean(
+      bundleExitPolicy?.noFixedTp ||
+      exitStyle === 'SMA_DYNAMIC_GAP' ||
       activeStrategy.layer5?.noFixedTp ||
+      activeStrategy.layer5?.exit50CloseEnabled ||
+      activeStrategy.layer5?.pureRobustIslandExit ||
       activeStrategy.name?.includes('Robust Island') ||
       activeStrategy.name?.includes('Liquidity Sweep') ||
       activeStrategy.id?.includes('champion_confirmed_retest_harvest30') ||
-      (activeStrategy.layer5 as any)?.harvestPolicy?.style === 'SMA_DYNAMIC_GAP' ||
-      (simPairDir as any)?.harvestPolicy?.style === 'SMA_DYNAMIC_GAP' ||
       isSweepOrReboundEntry
     );
     if (isNoFixedTp) {
@@ -1758,7 +1803,7 @@ export class StandaloneTradingEngine {
       takeProfit1 = 0;
       takeProfit2 = 0;
       tp = 0;
-      reasons.push('🌊 ROBUST ISLAND HARVEST: No fixed TP armed on-chain. Dynamic 30% gap harvest + 50% midpoint full exit active.');
+      reasons.push('🌊 AMBER BAND EXIT: No fixed TP armed on-chain. Sim Lab Tier 1 & Tier 2 dynamic gap harvest active.');
     }
 
     // ── Multi-Pillar Confidence Calculation ───────────────────────────────────
@@ -2206,9 +2251,13 @@ export class StandaloneTradingEngine {
     } else if (isTriggered && action === 'LONG') {
       // 🏛️ STANDARD RETEST (Passive Maker Post-Only, 0% fee)
       if (simPairDir?.retestLimitLong && simPairDir.retestLimitLong > 0) {
-        limitPrice = Number(simPairDir.retestLimitLong.toFixed(4));
+        const px = simPairDir.retestLimitLong;
+        const dec = px < 0.001 ? 8 : px < 0.05 ? 6 : px < 1 ? 5 : 4;
+        limitPrice = Number(px.toFixed(dec));
       } else if (ind.smaFast && ind.smaFast > 0 && Math.abs(entry - ind.smaFast) / ind.smaFast <= 0.0075) {
-        limitPrice = Number(Math.max(klines[klines.length - 1].low, ind.smaFast).toFixed(4));
+        const px = Math.max(klines[klines.length - 1].low, ind.smaFast);
+        const dec = px < 0.001 ? 8 : px < 0.05 ? 6 : px < 1 ? 5 : 4;
+        limitPrice = Number(px.toFixed(dec));
       } else {
         limitPrice = Number((entry * (1 - dynamicOffset)).toFixed(4));
       }
@@ -2217,9 +2266,13 @@ export class StandaloneTradingEngine {
     } else if (isTriggered && action === 'SHORT') {
       // Pullback Retest Limit Order #4: Prioritize Sim Lab pre-calculated maker limit, then fast SMA dynamic resistance ceiling, then top-of-book ask
       if (simPairDir?.retestLimitShort && simPairDir.retestLimitShort > 0) {
-        limitPrice = Number(simPairDir.retestLimitShort.toFixed(4));
+        const px = simPairDir.retestLimitShort;
+        const dec = px < 0.001 ? 8 : px < 0.05 ? 6 : px < 1 ? 5 : 4;
+        limitPrice = Number(px.toFixed(dec));
       } else if (ind.smaFast && ind.smaFast > 0 && Math.abs(entry - ind.smaFast) / ind.smaFast <= 0.0075) {
-        limitPrice = Number(Math.min(klines[klines.length - 1].high, ind.smaFast).toFixed(4));
+        const px = Math.min(klines[klines.length - 1].high, ind.smaFast);
+        const dec = px < 0.001 ? 8 : px < 0.05 ? 6 : px < 1 ? 5 : 4;
+        limitPrice = Number(px.toFixed(dec));
       } else {
         limitPrice = Number((entry * (1 + dynamicOffset)).toFixed(4));
       }
@@ -2231,40 +2284,24 @@ export class StandaloneTradingEngine {
     this.lastIndicatorsMap.set(symbol.replace('-', '/').toUpperCase(), ind);
     this.lastIndicatorsMap.set(symbol, ind);
 
-    // Dynamic Amber Band Harvest Prices: Prioritize Sim Lab broadcast, then strategy lambda weights
-    let gap30PriceVal: number | undefined = simPairDir?.gap30Price;
-    let gap50PriceVal: number | undefined = simPairDir?.gap50Price;
-
-    // Validate that any candidate gap price is within realistic bounds (<= 8% from entry) and in profitable direction
-    const isCandidateSensible = (cand: number | undefined | null) => {
-      if (!cand || cand <= 0) return false;
-      if (Math.abs(cand - entry) / entry > 0.08) return false;
-      return action === 'LONG' ? (cand > entry * 1.002) : (cand < entry * 0.998);
+    // Dynamic Amber Band Harvest Prices (Zero-Compute Client):
+    // Strictly received from Sim Lab pre-computed telemetry (pairDirectives / rollingWindowDirectives).
+    // Never invent or calculate client-side ATR or fallback formulas.
+    const isPairValidAmber = (c30: number | undefined | null, c50: number | undefined | null) => {
+      if (!c30 || !c50 || c30 <= 0 || c50 <= 0 || entry <= 0) return false;
+      if (Math.abs(c30 - entry) / entry > 0.30 || Math.abs(c50 - entry) / entry > 0.30) return false;
+      return action === 'LONG'
+        ? (c30 > entry * 1.002 && c50 > entry * 1.002 && c30 >= c50)
+        : (c30 < entry * 0.998 && c50 < entry * 0.998 && c30 <= c50);
     };
 
-    if (gap30PriceVal && !isCandidateSensible(gap30PriceVal)) gap30PriceVal = undefined;
-    if (gap50PriceVal && !isCandidateSensible(gap50PriceVal)) gap50PriceVal = undefined;
-
-    if ((!gap30PriceVal || !gap50PriceVal) && ind.smaFast && ind.smaSlow) {
-      const inner = ind.smaFast;
-      const longer = ind.smaSlow;
-      const lambda30 = (activeStrategy.layer5 as any)?.dynamicGapLambda ?? 0.30;
-      const lambda50 = (activeStrategy.layer5 as any)?.dynamicGapExitLambda ?? 0.50;
-      const cand30 = Number(((1 - lambda30) * inner + lambda30 * longer).toFixed(4));
-      const cand50 = Number(((1 - lambda50) * inner + lambda50 * longer).toFixed(4));
-      if (!gap30PriceVal && isCandidateSensible(cand30)) gap30PriceVal = cand30;
-      if (!gap50PriceVal && isCandidateSensible(cand50)) gap50PriceVal = cand50;
-    }
-
-    // Dynamic ATR expansion fallback when SMAs are missing, stale, or out of bounds
-    if (!gap30PriceVal || !gap50PriceVal) {
-      const atrSpread = (ind.atr14 && ind.atr14 > 0) ? ind.atr14 : (entry * 0.012);
-      if (!gap30PriceVal) {
-        gap30PriceVal = action === 'LONG' ? Number((entry + atrSpread * 1.35).toFixed(4)) : Number((entry - atrSpread * 1.35).toFixed(4));
-      }
-      if (!gap50PriceVal) {
-        gap50PriceVal = action === 'LONG' ? Number((entry + atrSpread * 2.35).toFixed(4)) : Number((entry - atrSpread * 2.35).toFixed(4));
-      }
+    const sim30 = simPairDir?.gap30Price ?? (pairRolling as any)?.exit3Target30;
+    const sim50 = simPairDir?.gap50Price ?? (pairRolling as any)?.exit3Target50;
+    let gap30PriceVal: number | undefined;
+    let gap50PriceVal: number | undefined;
+    if (isNoFixedTp && isPairValidAmber(sim30, sim50)) {
+      gap30PriceVal = sim30;
+      gap50PriceVal = sim50;
     }
 
     return {

@@ -263,9 +263,17 @@ export function evaluateTactic01SmaRetest(ctx: TacticalContext): TacticEvaluatio
   const { indicators: ind, currentPrice, bannedSides } = ctx;
   const params = { ...TACTICAL_REGISTRY.TACTIC_01_SMA_RETEST.defaultParameters, ...ctx.customParameters };
 
+  // Dynamic ADX Regime Gate from Sim Lab alpha-bundle (prevents SMA chop churn)
+  const adxGate = Number(params.adxGate ?? 22);
+  if (typeof ind.adx14 === 'number' && ind.adx14 > 0 && ind.adx14 < adxGate) {
+    return { tacticId: 'TACTIC_01_SMA_RETEST', tacticName: 'Dynamic SMA Retest', triggered: false, direction: 'HOLD', confidenceScore: 0, reasons: [`ADX ${ind.adx14.toFixed(1)} < dynamic gate ${adxGate} (chop suppressed)`] };
+  }
+
   const isBullishAlignment = ind.smaAlignment === 'BULLISH';
   const isBearishAlignment = ind.smaAlignment === 'BEARISH';
-  const tolerance = Number(params.tolerancePct || 0.35);
+  const atrPct = currentPrice > 0 && ind.atr14 ? (ind.atr14 / currentPrice) * 100 : 0.8;
+  const atrScaledTol = Number(Math.max(0.18, Math.min(0.70, atrPct * 0.45)).toFixed(3));
+  const tolerance = Number(params.tolerancePct || atrScaledTol || 0.35);
   const minWick = Number(params.minWickPct || 25.0);
 
   // Long check

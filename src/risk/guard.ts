@@ -137,6 +137,120 @@ export class RiskGuard {
   /**
    * Pre-trade validation before placing or simulating any order
    */
+  /**
+   * Fast deterministic pre-AI gate check so disqualified setups (stale trend age,
+   * WFE quarantine, SMA extension, AI Shield cool-off, macro freeze, banned side)
+   * are blocked immediately without stalling 30-50s in AI VERIFYING.
+   */
+  public preCheckDeterministicGates(signal: StandaloneSignal): { category: string; reason: string } | null {
+    const directives = standaloneEngine.getDirectives();
+    const action = signal.action;
+    if (action !== 'LONG' && action !== 'SHORT') {
+      return { category: 'RISK_GUARD', reason: 'Signal action is HOLD or unspecified' };
+    }
+
+    // 1. Banned direction check
+    if (directives.bannedSides && directives.bannedSides.includes(action)) {
+      return {
+        category: 'DIRECTIONAL_BAN',
+        reason: `🛑 Blocked by Sim Lab Directional Ban: ${action} is currently prohibited (${directives.regime || 'REGIME'}).`,
+      };
+    }
+
+    // 2. 15m AI Shield Trap Cool-Off
+    const lock = this.getActiveTrapCoolOff(signal.symbol, action);
+    if (lock.locked) {
+      return {
+        category: lock.trapCategory || 'RISK_GUARD',
+        reason: `🛑 Blocked by 15m AI Shield Trap Cool-Off: ${lock.trapCategory} (${lock.reason}) — ${lock.remainingMinutes}m remaining.`,
+      };
+    }
+
+    // 3. Rolling-Window Anti-Overfitting, Pure Freshness Gate & Fast SMA Retest Gate
+    try {
+      const { getLastSyncedBundle, getPairRollingDirectives } = require('../pipeline/sim-consumer');
+      const b = getLastSyncedBundle();
+      const rwDirectives = b?.rollingWindowDirectives;
+      const pairRolling = getPairRollingDirectives(signal.symbol);
+
+      if (rwDirectives?.active) {
+        if (rwDirectives?.quarantinedPairs?.includes(signal.symbol) || (pairRolling && pairRolling.wfe < 0.50)) {
+          const wfeVal = pairRolling?.wfe != null ? pairRolling.wfe.toFixed(2) : '< 0.50';
+          return {
+            category: 'RISK_GUARD',
+            reason: `🛑 Blocked by Rolling-Window Anti-Overfitting Protocol: ${signal.symbol} Walk-Forward Efficiency (WFE ${wfeVal} < 0.50) degraded. Quarantined from live execution.`,
+          };
+        }
+
+        const { getActiveStrategy, getSimPairDirective } = require('../strategy/manager');
+        const activeStrat = getActiveStrategy();
+        const pairDir = typeof getSimPairDirective === 'function' ? getSimPairDirective(signal.symbol) : undefined;
+        if (activeStrat?.layer1?.fastSmaRetestEnabled && pairRolling) {
+          // Trend-adaptive freshness gate: 0 from Sim Lab alpha-bundle means confirmed trend (unlimited continuation retests)
+          const rawMaxBars = (pairRolling as any).maxBarsSinceCross ?? (pairDir as any)?.maxBarsSinceCross ?? activeStrat?.layer1?.maxBarsSinceCrossover ?? 24;
+          const maxBars = Number(rawMaxBars);
+          const barsSinceCross = (typeof pairRolling.barsSinceCross === 'number')
+            ? pairRolling.barsSinceCross
+            : (pairDir?.barsSinceCross);
+          if (maxBars > 0 && typeof barsSinceCross === 'number' && barsSinceCross > maxBars) {
+            return {
+              category: 'RISK_GUARD',
+              reason: `🛑 Blocked by Robust Island Pure Freshness Gate: ${signal.symbol} trend age is ${barsSinceCross} bars (> ${maxBars} bars limit). Awaiting fresh crossover cycle.`,
+            };
+          }
+
+          // Dynamic ADX Chop Gate from Sim Lab alpha-bundle
+          const adxGate = Number((pairRolling as any).adxGate ?? (pairDir as any)?.adxGate ?? 0);
+          const adxObs = Number(signal.indicators?.adx14 ?? (pairRolling as any).adxObserved ?? (pairDir as any)?.adxObserved ?? 0);
+          if (adxGate > 0 && adxObs > 0 && adxObs < adxGate) {
+            return {
+              category: 'RISK_GUARD',
+              reason: `🛑 Blocked by Dynamic ADX Regime Gate: ${signal.symbol} ADX ${adxObs.toFixed(1)} < ${adxGate.toFixed(1)} (chop suppressed).`,
+            };
+          }
+
+          // Live fresh #8_ATR_0.45x retest check using live bar/price + Sim Lab Fast SMA
+          const liveTolPct = Number((pairRolling as any).retestTolPct ?? (pairDir as any)?.retestTolPct ?? activeStrat.layer1.fastSmaRetestTolerancePct ?? 0.35);
+          const fastSma = Number(signal.indicators?.smaFast || pairRolling.currentFastSma || 0);
+          const livePx = Number(signal.entryPrice || 0);
+          const liveDistPct = (fastSma > 0 && livePx > 0) ? Math.abs((livePx - fastSma) / fastSma) * 100 : null;
+          const retestPass = liveDistPct !== null
+            ? liveDistPct <= liveTolPct
+            : (action === 'LONG' ? pairRolling.priceRetestLong : pairRolling.priceRetestShort);
+          if (retestPass === false) {
+            const dist = liveDistPct !== null ? `${liveDistPct.toFixed(2)}%` : (pairRolling.priceVsFastSmaPct !== undefined ? `${pairRolling.priceVsFastSmaPct.toFixed(2)}%` : 'unconfirmed');
+            return {
+              category: 'RISK_GUARD',
+              reason: `🛑 Blocked by Robust Island Fast SMA Retest Gate: ${signal.symbol} ${action} price extended from Fast SMA(${pairRolling.fastPeriod}) (${dist} away, tol ±${liveTolPct}%). Waiting for dynamic trampoline retest.`,
+            };
+          }
+        }
+      }
+    } catch {}
+
+    // 4. Sim Lab Macro News Freeze & Pair Directives
+    try {
+      const { getLastSyncedBundle } = require('../pipeline/sim-consumer');
+      const b = getLastSyncedBundle();
+      if (typeof b?.macro?.nearestNewsMinutes === 'number' && b.macro.nearestNewsMinutes <= 30 && b.macro.nearestNewsMinutes >= -15) {
+        return {
+          category: 'MACRO_NEWS_WHIPSAW',
+          reason: `🛑 Blocked by Sim Lab Macro News Freeze: Event "${b.macro.nearestNewsTitle || 'High-Impact USD Announcement'}" in ${b.macro.nearestNewsMinutes}m. Trading halted.`,
+        };
+      }
+      const { getSimPairDirective } = require('../strategy/manager');
+      const simDir = getSimPairDirective(signal.symbol);
+      if (simDir?.coolOffActive && (!simDir.bannedSide || simDir.bannedSide === 'BOTH' || simDir.bannedSide === action)) {
+        return {
+          category: simDir.bannedSide === action ? 'DIRECTIONAL_BAN' : 'RISK_GUARD',
+          reason: `🛑 Blocked by Sim Lab Pair Directives: ${simDir.reason || 'Automated Fleet Cooldown active'}.`,
+        };
+      }
+    } catch {}
+
+    return null;
+  }
+
   public validateSignal(
     signal: StandaloneSignal,
     aiEval: AIBrainEvaluation,

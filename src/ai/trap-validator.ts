@@ -362,15 +362,52 @@ export function evaluateAITrapShield(
   }
 
   // ── 2. TECHNICAL TRAP VALIDATION ───────────────────────────────────────────
+  // A0. RSI Exhaustion Shield (prevents shorting oversold bounces & chasing overbought tops)
+  if (candidateAction === 'SHORT' && ind.rsi14 > 0 && ind.rsi14 < 38) {
+    const res: AITrapValidationResult = {
+      timestamp: Date.now(),
+      symbol,
+      candidateAction,
+      signalConfidence: signal.confidence,
+      verdict: 'TRAP_EVENT',
+      trapCategory: 'EXHAUSTION_RSI_SHORT',
+      vetoTrade: true,
+      confidence: 85,
+      convictionBonus: 0,
+      metricsEvaluated: metrics,
+      reasoning: `🛡️ [RSI EXHAUSTION VETO] 15m RSI (${ind.rsi14.toFixed(1)}) < 38 oversold floor. Shorting into bounce zone is strictly vetoed.`,
+      modelUsed: modelUsedStr,
+    };
+    return cacheAndReturn(res, symbol, candidateAction, currentPrice, shieldGate);
+  }
+  if (candidateAction === 'LONG' && ind.rsi14 > 74) {
+    const res: AITrapValidationResult = {
+      timestamp: Date.now(),
+      symbol,
+      candidateAction,
+      signalConfidence: signal.confidence,
+      verdict: 'TRAP_EVENT',
+      trapCategory: 'EXHAUSTION_RSI_LONG',
+      vetoTrade: true,
+      confidence: 85,
+      convictionBonus: 0,
+      metricsEvaluated: metrics,
+      reasoning: `🛡️ [RSI EXHAUSTION VETO] 15m RSI (${ind.rsi14.toFixed(1)}) > 74 overbought ceiling. Chasing stretched top is strictly vetoed.`,
+      modelUsed: modelUsedStr,
+    };
+    return cacheAndReturn(res, symbol, candidateAction, currentPrice, shieldGate);
+  }
+
   // A. Adaptive Rejection Wick Traps
-  let wickTol = simDir?.upperWickThresholdPct || directives?.bullTrapUpperWickPct || 45;
+  const rawWickTol = simDir?.upperWickThresholdPct || directives?.bullTrapUpperWickPct || 35;
+  let wickTol = candidateAction === 'LONG' ? Math.min(35, rawWickTol) : Math.min(45, rawWickTol);
   if (hasSimLabMicrostructure) {
     if (vpinToxicity > 0.28 || entropy > 0.92) {
-      wickTol = Math.max(30, wickTol - 10); // Dynamically tighten tolerance during turbulent flow
+      wickTol = Math.max(25, wickTol - 10); // Dynamically tighten tolerance during turbulent flow
     } else if (l2DepthRatio > 1.5 && candidateAction === 'LONG') {
-      wickTol = Math.min(50, wickTol + 5);  // Relax tolerance when solid bid cushion exists
+      wickTol = Math.min(35, wickTol + 3);  // Keep strict 35% cap for LONGs even with bid cushion
     } else if (l2DepthRatio < 0.67 && candidateAction === 'SHORT') {
-      wickTol = Math.min(50, wickTol + 5);
+      wickTol = Math.min(45, wickTol + 5);
     }
   }
 

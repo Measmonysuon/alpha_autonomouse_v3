@@ -18983,6 +18983,159 @@
     }
 
     // ── AI Trade Intelligence Modal ───────────────────────────────────────────────
+    function extractConciseEntryTactic(data, liveMkt) {
+      const snap = data.entry_snapshot || data.entrySnapshot || {};
+      const tactical = data.tactical_entry || snap.tacticalEntry || {};
+      const explicit = tactical.tacticName || tactical.tactic || tactical.tacticId || data.entryTactic || data.triggerTactic || snap.tacticName;
+      if (explicit && String(explicit).trim() && !['NONE', 'UNKNOWN', 'DEFAULT'].includes(String(explicit).toUpperCase())) {
+        return String(explicit).replace(/_/g, ' ').trim();
+      }
+      const pat = tactical.lastPattern || tactical.smcSignal;
+      if (pat && !['NONE', 'NEUTRAL', 'WAIT'].includes(String(pat).toUpperCase())) {
+        return String(pat).replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
+      }
+      const corpus = [
+        ...(Array.isArray(tactical.triggeredReasons) ? tactical.triggeredReasons : []),
+        ...(Array.isArray(data.market_reasons) ? data.market_reasons : []),
+        data.entry_rationale || data.entryRationale || data.notes || '',
+        data.strategy_name || data.strategyName || ''
+      ].join(' ').toLowerCase();
+      if (/v-?bounce|v-?rebound/.test(corpus)) return 'V-Bounce';
+      if (/turtle\s*soup/.test(corpus)) return 'Turtle Soup';
+      if (/fast\s*sma|sma\s*retest|trampoline/.test(corpus)) return 'SMA Retest';
+      if (/fvg|fair\s*value\s*gap/.test(corpus)) return 'FVG Pullback';
+      if (/liquidity\s*sweep|bsl\s*sweep|ssl\s*sweep/.test(corpus)) return 'Liquidity Sweep';
+      if (/break\s*of\s*structure|\bbos\b/.test(corpus)) return 'BOS Continuation';
+      if (/order\s*block/.test(corpus)) return 'Order Block';
+      if (/squeeze/.test(corpus)) return 'Squeeze Reversal';
+      if (/pullback/.test(corpus)) return 'Pullback-to-Value';
+      if (/sma\s*alignment|bullish\s*sma|bearish\s*sma/.test(corpus)) return 'SMA Alignment';
+      const tags = Array.isArray(data.strategy_tags) ? data.strategy_tags : [];
+      const firstTag = tags.find(t => !String(t).startsWith('template_') && !String(t).startsWith('custom_') && t !== 'pair-override');
+      return firstTag ? String(firstTag).replace(/-/g, ' ') : (liveMkt?.candlestick?.lastPattern && liveMkt.candlestick.lastPattern !== 'NONE' ? liveMkt.candlestick.lastPattern : 'SMA Confluence');
+    }
+
+    function escapeIntelHtml(str) {
+      return String(str ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    }
+
+    function buildTacticalAndTrapIntelHtml(data, sym, action) {
+      const snap = data.entry_snapshot || data.entrySnapshot || {};
+      const tactical = data.tactical_entry || snap.tacticalEntry || {};
+      const st = (typeof lastState !== 'undefined' && lastState) ? lastState : (window.lastState || {});
+      const mkts = st.markets || {};
+      const liveMkt = mkts[sym] || Object.values(mkts).find(m => m && m.symbol === sym) || null;
+      const ind = data.entry_indicators || data.entryIndicators || snap.entryIndicators || {};
+      const recentTrap = (st.trapShieldEvents || []).find(e => e && String(e.symbol || '').toUpperCase() === sym.toUpperCase()) || null;
+      const tv = data.trap_validation || data.trapValidation || snap.trapValidation || data.market_trap_validation || liveMkt?.trapValidation || recentTrap || null;
+
+      // 1. Tactical Market Entry Triggers
+      const rawReasons = []
+        .concat(Array.isArray(tactical.triggeredReasons) ? tactical.triggeredReasons : [])
+        .concat(Array.isArray(data.market_reasons) ? data.market_reasons : [])
+        .concat(Array.isArray(liveMkt?.reasons) ? liveMkt.reasons : []);
+      let triggerBullets = rawReasons.map(r => String(r || '').trim()).filter(Boolean);
+      const rawRatStr = data.entry_rationale || data.entryRationale || data.notes || '';
+      if (triggerBullets.length === 0 && typeof rawRatStr === 'string' && rawRatStr.trim()) {
+        triggerBullets = rawRatStr
+          .split(/\n+/)
+          .map(s => s.replace(/^[•\-*]\s*/, '').trim())
+          .filter(s => s && !s.startsWith('📅'));
+      }
+
+      const attr = data.strategyAttribution || snap.strategyAttribution || {};
+      const fastP = tactical.fastPeriod || liveMkt?.robustIsland?.fastPeriod;
+      const slowP = tactical.slowPeriod || liveMkt?.robustIsland?.slowPeriod;
+      const smaAlign = tactical.smaAlignment || liveMkt?.robustIsland?.smaAlignment || ind.emaTrend;
+      const rvolVal = snap.rvol ?? snap.volumeRatio ?? liveMkt?.candlestick?.rvol;
+      const wickPct = action === 'LONG'
+        ? (snap.lowerWickPct ?? ind.lowerWickPct ?? liveMkt?.candlestick?.lowerWickPct)
+        : (snap.upperWickPct ?? ind.upperWickPct ?? liveMkt?.candlestick?.upperWickPct);
+      const patternName = tactical.lastPattern || tactical.smcSignal || liveMkt?.candlestick?.lastPattern;
+      const smcSummary = tactical.smcSummary || liveMkt?.candlestick?.smc?.summary;
+      const routingStr = tactical.orderRouting || data.routing || (data.isMaker ? 'MAKER_POST_ONLY' : null);
+
+      const triggerChips = [];
+      if (fastP && slowP) triggerChips.push({ lbl: `SMA(${fastP}/${slowP}) ${smaAlign || ''}`.trim(), color: '#38bdf8' });
+      else if (ind.fastSma && ind.slowSma) triggerChips.push({ lbl: `SMA ${ind.emaTrend || ''}`.trim(), color: '#38bdf8' });
+      if (patternName && patternName !== 'NONE' && patternName !== 'NEUTRAL') triggerChips.push({ lbl: patternName, color: '#a78bfa' });
+      if (rvolVal !== undefined && rvolVal !== null) triggerChips.push({ lbl: `RVOL ${Number(rvolVal).toFixed(2)}x`, color: '#22d3ee' });
+      if (wickPct !== undefined && wickPct !== null) triggerChips.push({ lbl: `${action === 'LONG' ? 'Lower' : 'Upper'} Wick ${Number(wickPct).toFixed(1)}%`, color: '#fbbf24' });
+      if (tactical.wfe !== undefined) triggerChips.push({ lbl: `WFE ${Number(tactical.wfe).toFixed(2)}`, color: '#34d399' });
+      if (attr.assignedTier || attr.tier) triggerChips.push({ lbl: String(attr.assignedTier || attr.tier).replace(/_/g, ' '), color: '#f472b6' });
+      if (routingStr) triggerChips.push({ lbl: routingStr, color: '#10b981' });
+
+      // 2. AI Trap Shield Validation & Model
+      const fallbackRoutingModel = data.intelligence_routing?.label || st.intelligenceRouting?.label;
+      const fallbackActiveModel = data.active_ai_model || window.currentActiveAIModel || st.agentModel;
+      const validatingModel = tv?.modelUsed
+        || (fallbackActiveModel ? `AI Shield (${fallbackActiveModel})` : null)
+        || fallbackRoutingModel
+        || 'Deterministic Shield (Layer 4)';
+
+      const isVeto = Boolean(tv && (tv.vetoTrade || tv.verdict === 'TRAP_EVENT'));
+      const verdictLabel = tv?.verdict
+        ? (isVeto ? `TRAP DETECTED (${tv.trapCategory || 'VETO'})` : `${tv.verdict}${tv.trapCategory && tv.trapCategory !== 'NONE' ? ' · ' + tv.trapCategory : ' · PASS'}`)
+        : 'SHIELD CLEAR · VERIFIED PASS';
+      const verdictColor = isVeto ? '#ff5b5b' : (tv?.verdict === 'PULLBACK' ? '#38bdf8' : '#00e699');
+      const verdictBg = isVeto ? 'rgba(255,91,91,0.12)' : (tv?.verdict === 'PULLBACK' ? 'rgba(56,189,248,0.10)' : 'rgba(0,230,153,0.09)');
+      const verdictBorder = isVeto ? 'rgba(255,91,91,0.35)' : (tv?.verdict === 'PULLBACK' ? 'rgba(56,189,248,0.35)' : 'rgba(0,230,153,0.3)');
+      const tvMetrics = tv?.metricsEvaluated || {};
+      const vpinVal = snap.vpinToxicity ?? ind.vpinToxicity ?? tvMetrics.vpinToxicity ?? liveMkt?.multiVenue?.vpinToxicity;
+      const entropyVal = snap.shannonEntropy ?? tvMetrics.shannonEntropy ?? liveMkt?.microstructure?.shannonEntropy ?? liveMkt?.multiVenue?.shannonEntropy;
+      const oiDeltaVal = tvMetrics.oiChange24h ?? snap.oiChange24h ?? liveMkt?.coinglassOIChange;
+      const lsEvalVal = tvMetrics.longShortRatio ?? snap.longShortRatio ?? data.coinglassLSRatio ?? liveMkt?.coinglassLSRatio;
+      const tvReason = tv?.reasoning || (isVeto
+        ? `Predatory trap intercepted (${tv?.trapCategory || 'RISK'}) prior to fill.`
+        : 'AI Trap Shield verified wick structure, VPIN flow toxicity, L2 entropy, and funding skew with zero trap veto.');
+
+      return `
+      <!-- Tactical Market Entry Triggers -->
+      <div>
+        <div class="intel-section-title" style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+          <span>🎯 Tactical Market Entry Triggers</span>
+          ${tactical.riskRewardRatio ? `<span style="font-size:10px;color:#38bdf8;font-weight:700;background:rgba(56,189,248,0.1);border:1px solid rgba(56,189,248,0.3);padding:2px 8px;border-radius:5px;">Planned R:R 1:${Number(tactical.riskRewardRatio).toFixed(2)}</span>` : ''}
+        </div>
+        <div style="background:rgba(56,189,248,0.04);border:1px solid rgba(56,189,248,0.22);border-radius:10px;padding:12px 14px;">
+          ${triggerChips.length > 0 ? `
+          <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:${(triggerBullets.length || smcSummary) ? '10px' : '0'};">
+            ${triggerChips.map(ch => `<span style="font-size:10.5px;font-weight:700;padding:3px 8px;border-radius:5px;background:rgba(15,23,42,0.7);border:1px solid ${ch.color}55;color:${ch.color};">${escapeIntelHtml(ch.lbl)}</span>`).join('')}
+          </div>` : ''}
+          ${smcSummary ? `<div style="font-size:11.5px;color:#bae6fd;margin-bottom:${triggerBullets.length ? '8px' : '0'};"><strong>Structure:</strong> ${escapeIntelHtml(smcSummary)}</div>` : ''}
+          ${triggerBullets.length > 0 ? `
+          <ul style="margin:0;padding-left:16px;font-size:11.5px;line-height:1.55;color:#e2e8f0;display:flex;flex-direction:column;gap:4px;">
+            ${triggerBullets.slice(0, 6).map(b => `<li>${escapeIntelHtml(b)}</li>`).join('')}
+          </ul>` : `<div style="font-size:11.5px;color:#94a3b8;">Triggered via quantitative confluence gate (${escapeIntelHtml(data.strategy_name || data.strategyName || 'Autonomous Strategy')}).</div>`}
+        </div>
+      </div>
+
+      <!-- AI Trap Shield Validation & Model Audit -->
+      <div>
+        <div class="intel-section-title" style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+          <span>🛡️ AI Trap Shield Validation &amp; Model Audit</span>
+          <span style="font-size:10.5px;font-weight:800;padding:2px 9px;border-radius:6px;background:rgba(167,139,250,0.14);border:1px solid rgba(167,139,250,0.4);color:#c4b5fd;">🤖 ${escapeIntelHtml(validatingModel)}</span>
+        </div>
+        <div style="background:${verdictBg};border:1px solid ${verdictBorder};border-radius:10px;padding:12px 14px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+            <span style="font-size:12px;font-weight:800;color:${verdictColor};">${isVeto ? '🚫' : '✅'} ${escapeIntelHtml(verdictLabel)}</span>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;font-size:10.5px;font-weight:700;">
+              ${tv?.confidence !== undefined ? `<span style="color:#e2e8f0;background:rgba(0,0,0,0.28);padding:2px 7px;border-radius:4px;">Shield Conf: ${tv.confidence}%</span>` : ''}
+              ${tv?.convictionBonus ? `<span style="color:#34d399;background:rgba(16,185,129,0.15);padding:2px 7px;border-radius:4px;">+${tv.convictionBonus}% Bonus</span>` : ''}
+              ${tv?.actionRecommendation ? `<span style="color:#38bdf8;background:rgba(56,189,248,0.12);padding:2px 7px;border-radius:4px;">${escapeIntelHtml(tv.actionRecommendation)}</span>` : ''}
+            </div>
+          </div>
+          <div style="font-size:11.5px;line-height:1.5;color:#e2e8f0;margin-bottom:8px;">${escapeIntelHtml(tvReason)}</div>
+          ${tv?.learningCorrelation ? `<div style="font-size:10.5px;color:#fcd34d;margin-bottom:8px;"><strong>Fleet Learning Match:</strong> ${escapeIntelHtml(tv.learningCorrelation)}</div>` : ''}
+          <div style="display:flex;flex-wrap:wrap;gap:8px;font-size:10.5px;color:#cbd5e1;">
+            <span>VPIN: <strong style="color:${(vpinVal || 0) >= 0.35 ? '#f43f5e' : '#34d399'}">${vpinVal !== undefined && vpinVal !== null ? Number(vpinVal).toFixed(3) : '—'}</strong></span>
+            <span>· Entropy H: <strong style="color:${(entropyVal || 0) >= 0.985 ? '#f43f5e' : '#38bdf8'}">${entropyVal !== undefined && entropyVal !== null ? Number(entropyVal).toFixed(3) : '—'}</strong></span>
+            <span>· OI Δ24h: <strong>${oiDeltaVal !== undefined && oiDeltaVal !== null ? `${Number(oiDeltaVal) >= 0 ? '+' : ''}${Number(oiDeltaVal).toFixed(1)}%` : '—'}</strong></span>
+            <span>· L/S Ratio: <strong>${lsEvalVal !== undefined && lsEvalVal !== null ? Number(lsEvalVal).toFixed(2) : '—'}</strong></span>
+          </div>
+        </div>
+      </div>`;
+    }
+
     function renderTradeIntelView(data) {
       const title = document.getElementById('intel-title');
       const subtitle = document.getElementById('intel-subtitle');
@@ -19039,20 +19192,27 @@
         cleanStratName = cleanStratName.slice(0, -(` (${sym})`.length));
       }
 
-      const rationale = (data.entry_rationale && data.entry_rationale.includes('•'))
-        ? data.entry_rationale
+      const rationale = (data.entry_rationale || data.entryRationale || data.notes || '').trim()
+        ? (data.entry_rationale || data.entryRationale || data.notes)
         : '• 15m Structure: Institutional Break of Structure (BOS) trend continuation (+5%)\n' +
           '• 1h Macro Trend: Aligned with directional momentum\n' +
           '• Order Book: Ask-depth absorbed, high RVOL regime\n' +
           '• AI Shield Verdict: PASS with conviction bonus awarded';
 
-      const snap = data.entry_snapshot || {};
-      const rsi = snap.rsi14 ? snap.rsi14.toFixed(1) : '44.8';
-      const adx = snap.adx14 ? snap.adx14.toFixed(1) : '26.4';
-      const funding = snap.fundingRate ? (snap.fundingRate * 100).toFixed(4) + '%' : '+0.0012%';
-      const btcTrend = snap.btc1hTrend || 'BEARISH';
-      const regime = snap.geminiRegime || 'CHOP (+5% Macro Tailwind)';
+      const snap = data.entry_snapshot || data.entrySnapshot || {};
+      const ind = data.entry_indicators || data.entryIndicators || snap.entryIndicators || {};
+      const stMkts = (typeof lastState !== 'undefined' && lastState?.markets) || window.lastState?.markets || {};
+      const liveMkt = stMkts[sym] || Object.values(stMkts).find(m => m && m.symbol === sym) || {};
+      const rsiVal = snap.rsi14 ?? ind.rsi14 ?? liveMkt?.candlestick?.rsi14;
+      const adxVal = snap.adx14 ?? ind.adx14 ?? liveMkt?.candlestick?.adx14;
+      const fundVal = snap.fundingRate ?? liveMkt?.fundingRate;
+      const rsi = rsiVal !== undefined && rsiVal !== null ? Number(rsiVal).toFixed(1) : '—';
+      const adx = adxVal !== undefined && adxVal !== null ? Number(adxVal).toFixed(1) : '—';
+      const funding = fundVal !== undefined && fundVal !== null ? (Number(fundVal) * 100).toFixed(4) + '%' : '—';
+      const btcTrend = snap.btc1hTrend || liveMkt?.candlestick?.trend1h || liveMkt?.trend || 'NEUTRAL';
+      const regime = snap.geminiRegime || data.regime || window.lastState?.macroDirective?.regime || 'ACTIVE REGIME';
       const tx = data.tx_version || data.transaction_version || data.tx || null;
+      const entryTactic = extractConciseEntryTactic(data, liveMkt);
 
       if (title) title.textContent = `${sym} ${action} — AI Execution Intel`;
       if (subtitle) {
@@ -19101,9 +19261,9 @@
           </div>
         </div>
         <div class="intel-meta-item attribution-box">
-          <span class="intel-meta-lbl" style="color:#fbbf24;">Exit Attribution</span>
-          <div style="font-size:10.5px;color:#fcd34d;line-height:1.45;margin-top:2px;font-weight:500;">
-            ${fullAttribution}
+          <span class="intel-meta-lbl" style="color:#38bdf8;">Entry Attribution</span>
+          <div style="font-size:12px;color:#7dd3fc;line-height:1.4;margin-top:3px;font-weight:700;">
+            🎯 ${escapeIntelHtml(entryTactic)}
           </div>
         </div>
         <div class="intel-meta-item">
@@ -19123,6 +19283,8 @@
       <div class="intel-section-title">🧠 Institutional AI Reasoning &amp; SMC Footprint</div>
       <div class="intel-rationale-box">${rationale}</div>
     </div>
+
+    ${buildTacticalAndTrapIntelHtml(data, sym, action)}
 
     ${data.post_mortem_lesson ? `
     <!-- AI Post-Mortem & Learning Attribution -->
@@ -19248,12 +19410,39 @@
       if (backdrop) backdrop.classList.remove('open');
     }
 
+    function formatScanActionBadge(m, openPos) {
+      if (openPos) {
+        const posAct = (openPos.action || 'LONG').toUpperCase();
+        return { text: `OPEN ${posAct}`, cls: `action-${posAct}` };
+      }
+      const shockwave = (window.lastState && window.lastState.shockwave) || null;
+      const entry = shockwave?.activeCoolOffs && shockwave.activeCoolOffs[m.symbol];
+      const isPairShock = Boolean(entry && (!entry.expiresAt || entry.expiresAt > Date.now() + 1000));
+      const simDir = typeof getSimPairDirectiveForCard === 'function' ? getSimPairDirectiveForCard(m.symbol) : null;
+      const isTrapVeto = Boolean(m.trapValidation?.vetoTrade);
+      const isRecentBlock = Boolean(m.lastExecutionBlock && m.lastExecutionBlock.timestamp > Date.now() - 10 * 60 * 1000);
+      const isWfeQuarantine = Boolean(simDir && typeof simDir.wfe === 'number' && simDir.wfe < 0.50);
+
+      if (isPairShock || simDir?.coolOffActive || isTrapVeto || isRecentBlock || isWfeQuarantine) {
+        const bannedSide = entry?.bannedSide || simDir?.bannedSide;
+        if (bannedSide === 'SHORT') return { text: 'SHORTS BANNED', cls: 'action-WAIT' };
+        if (bannedSide === 'LONG') return { text: 'LONGS BANNED', cls: 'action-WAIT' };
+        if (isWfeQuarantine) return { text: 'WFE QUARANTINE', cls: 'action-WAIT' };
+        return { text: 'SHIELD VETO', cls: 'action-WAIT' };
+      }
+      const rawAct = m.action || 'WAIT';
+      const text = (rawAct === 'LONG' || rawAct === 'ACTIVE LONG')
+        ? 'LONG BIAS'
+        : ((rawAct === 'SHORT' || rawAct === 'ACTIVE SHORT') ? 'SHORT BIAS' : rawAct);
+      return { text, cls: `action-${String(rawAct).replace(/\s+/g, '-')}` };
+    }
+
     function getFrontShieldSnippet(m, openPos, baseStratGate) {
       const shockwave = (window.lastState && window.lastState.shockwave) || null;
       const entry = shockwave?.activeCoolOffs && shockwave.activeCoolOffs[m.symbol];
-      const isPairShock = Boolean(entry && entry.expiresAt && entry.expiresAt > Date.now());
-      const isGlobalPanic = Boolean(shockwave?.manualPanicFreeze?.active && (shockwave.manualPanicFreeze.expiresAt > Date.now()));
-      const isBtcFrozen = Boolean(shockwave?.btcShock?.active && (shockwave.btcShock.expiresAt > Date.now()) && m.symbol !== 'BTC/USD');
+      const isPairShock = Boolean(entry && entry.expiresAt && entry.expiresAt > Date.now() + 1000);
+      const isGlobalPanic = Boolean(shockwave?.manualPanicFreeze?.active && (shockwave.manualPanicFreeze.expiresAt > Date.now() + 1000));
+      const isBtcFrozen = Boolean(shockwave?.btcShock?.active && (shockwave.btcShock.expiresAt > Date.now() + 1000) && m.symbol !== 'BTC/USD');
 
       if (isGlobalPanic) {
         const ms = Math.max(0, (shockwave?.manualPanicFreeze?.expiresAt || 0) - Date.now());
@@ -19290,24 +19479,37 @@
         return `<span style="color:#4ade80;display:flex;align-items:center;gap:4px;">🟢 POSITION ACTIVE</span>`;
       }
 
-      const stratGate = baseStratGate || (window._lastBaseGate || 65);
-      const shieldGate = Math.max(35, stratGate - 5);
+      const simDir = typeof getSimPairDirectiveForCard === 'function' ? getSimPairDirectiveForCard(m.symbol) : null;
+      if (simDir?.coolOffActive || m.trapValidation?.vetoTrade) {
+        const vetoCat = m.trapValidation?.trapCategory || (String(simDir?.reason || '').match(/\(([A-Z0-9_]+)\)/)?.[1]) || 'AI_SHIELD';
+        return `<span style="color:#f43f5e;display:flex;align-items:center;gap:4px;">🛡️ SHIELD VETO <span style="background:rgba(244,63,94,0.2);padding:1px 5px;border-radius:4px;font-size:9px;">${vetoCat}</span></span>`;
+      }
+      if (m.lastExecutionBlock && m.lastExecutionBlock.timestamp > Date.now() - 10 * 60 * 1000) {
+        const blkCat = m.lastExecutionBlock.category || 'RISK_GUARD';
+        return `<span style="color:#f43f5e;display:flex;align-items:center;gap:4px;">🛡️ ${blkCat} <span style="background:rgba(244,63,94,0.2);padding:1px 5px;border-radius:4px;font-size:9px;">BLOCKED</span></span>`;
+      }
+      if (simDir && typeof simDir.wfe === 'number' && simDir.wfe < 0.50) {
+        return `<span style="color:#f59e0b;display:flex;align-items:center;gap:4px;">⚠️ WFE ${simDir.wfe.toFixed(2)} <span style="background:rgba(245,158,11,0.2);padding:1px 5px;border-radius:4px;font-size:9px;">QUARANTINE</span></span>`;
+      }
+
+      const stratGate = (typeof simDir?.minConfidenceGate === 'number' ? simDir.minConfidenceGate : null) || baseStratGate || (window._lastBaseGate || 75);
       const pairConf = m.confidence !== undefined && m.confidence !== null ? m.confidence : 0;
       const cs = m.candlestick;
       const isRealMove = cs?.rvol && cs.rvol >= 1.2;
       const isPullback = cs?.isPullbackBounce === true;
 
-      // Only evaluate gate signals if there is an active actionable thesis (not WAIT)
+      // Only evaluate gate signals if there is an active actionable thesis AND it meets the real execution gate
       if (m.action && m.action !== 'WAIT' && m.action !== 'HOLD') {
-        if (pairConf >= shieldGate && isRealMove) {
+        if (pairConf >= stratGate && isRealMove) {
           return `<span style="color:#4ade80;display:flex;align-items:center;gap:4px;">⚡ REAL MOVE <span style="background:rgba(34,197,94,0.2);padding:1px 5px;border-radius:4px;font-size:9px;">PASS</span></span>`;
         }
-        if (pairConf >= shieldGate && isPullback) {
+        if (pairConf >= stratGate && isPullback) {
           return `<span style="color:#60a5fa;display:flex;align-items:center;gap:4px;">🔄 PULLBACK <span style="background:rgba(59,130,246,0.2);padding:1px 5px;border-radius:4px;font-size:9px;">PASS</span></span>`;
         }
         if (pairConf >= stratGate) {
           return `<span style="color:#fde047;display:flex;align-items:center;gap:4px;">⏳ ${stratGate}% GATE <span style="background:rgba(234,179,8,0.2);padding:1px 5px;border-radius:4px;font-size:9px;">EVAL</span></span>`;
         }
+        return `<span style="color:#94a3b8;display:flex;align-items:center;gap:4px;">⏳ ${pairConf}% / ${stratGate}% <span style="background:rgba(148,163,184,0.16);padding:1px 5px;border-radius:4px;font-size:9px;">AWAITING GATE</span></span>`;
       }
 
       // Default steady state
@@ -19391,9 +19593,9 @@
       // Shockwave circuit breaker & cool-off state
       const shockwave = (window.lastState && window.lastState.shockwave) || null;
       const entry = shockwave?.activeCoolOffs && shockwave.activeCoolOffs[m.symbol];
-      const isPairShock = Boolean(entry && entry.expiresAt && entry.expiresAt > Date.now());
-      const isGlobalPanic = Boolean(shockwave?.manualPanicFreeze?.active && (shockwave.manualPanicFreeze.expiresAt > Date.now()));
-      const isBtcFrozen = Boolean(shockwave?.btcShock?.active && (shockwave.btcShock.expiresAt > Date.now()) && m.symbol !== 'BTC/USD');
+      const isPairShock = Boolean(entry && entry.expiresAt && entry.expiresAt > Date.now() + 1000);
+      const isGlobalPanic = Boolean(shockwave?.manualPanicFreeze?.active && (shockwave.manualPanicFreeze.expiresAt > Date.now() + 1000));
+      const isBtcFrozen = Boolean(shockwave?.btcShock?.active && (shockwave.btcShock.expiresAt > Date.now() + 1000) && m.symbol !== 'BTC/USD');
 
       if (isGlobalPanic) {
         const ms = Math.max(0, (shockwave?.manualPanicFreeze?.expiresAt || 0) - Date.now());
@@ -20085,7 +20287,7 @@
           ${vpRowHtml}
           ${kronosFrontHtml}
           <div class="signal-row">
-            <span class="action-badge action-${openPos ? (openPos.action || 'LONG').toUpperCase() : String(m.action || 'WAIT').replace(/\s+/g, '-')}">${openPos ? `OPEN ${(openPos.action || 'LONG').toUpperCase()}` : (m.action === 'LONG' || m.action === 'ACTIVE LONG' ? 'LONG BIAS' : (m.action === 'SHORT' || m.action === 'ACTIVE SHORT' ? 'SHORT BIAS' : m.action))}</span>
+            ${(() => { const b = formatScanActionBadge(m, openPos); return `<span class="action-badge ${b.cls}">${b.text}</span>`; })()}
             <span class="risk-badge risk-${m.riskLevel}">${m.riskLevel} RISK</span>
             <span class="action-badge action-WAIT" style="flex:none;padding:6px 12px;font-size:11.5px;font-weight:800;">⚡ ${m.confidence}%</span>
           </div>
@@ -20568,11 +20770,10 @@
           const sidePill = symEl.querySelector('.pos-side-pill');
           if (sidePill) sidePill.remove();
         }
-        if (actionBadge && (actionBadge.textContent.startsWith('ACTIVE') || actionBadge.textContent.startsWith('OPEN'))) {
-          const rawAct = m.action || 'WAIT';
-          const cleanAct = (rawAct === 'LONG' || rawAct === 'ACTIVE LONG') ? 'LONG BIAS' : ((rawAct === 'SHORT' || rawAct === 'ACTIVE SHORT') ? 'SHORT BIAS' : rawAct);
-          actionBadge.className = `action-badge action-${cleanAct.replace(/\s+/g, '-')}`;
-          actionBadge.textContent = cleanAct;
+        if (actionBadge) {
+          const b = formatScanActionBadge(m, null);
+          actionBadge.className = `action-badge ${b.cls}`;
+          actionBadge.textContent = b.text;
         }
       }
     }

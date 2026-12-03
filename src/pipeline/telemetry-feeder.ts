@@ -47,6 +47,22 @@ export interface ClientTelemetryPayload {
       closedAt?: number;
       confidence?: number;
       strategyName?: string;
+      regime?: string;
+      leverage?: number;
+      allocatedUsd?: number;
+      postMortemLesson?: string;
+      entryIndicators?: {
+        rsi14?: number;
+        adx14?: number;
+        upperWickPct?: number;
+        lowerWickPct?: number;
+        emaTrend?: string;
+        fastSma?: number;
+        slowSma?: number;
+        vpinToxicity?: number;
+        cvdTrend?: string;
+        orderFlowDelta?: number;
+      };
     }>;
   };
 
@@ -149,10 +165,15 @@ export async function buildTelemetryPayload(
       realizedPnlPct: t.pnlPct || 0,
       rMultiple,
       barsHeld,
-      exitReason: t.status,
+      exitReason: t.exitReason || t.status,
       closedAt: t.closedAt,
       confidence: t.confidence,
       strategyName: t.strategyName,
+      regime: t.regime,
+      leverage: t.leverage,
+      allocatedUsd: t.allocatedUsd,
+      postMortemLesson: t.postMortemLesson,
+      entryIndicators: t.entryIndicators,
     };
   });
 

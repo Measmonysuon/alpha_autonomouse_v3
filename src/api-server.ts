@@ -807,6 +807,10 @@ export async function fetchLiveBulkTickers(): Promise<void> {
       if (!volume24hUsd) {
         volume24hUsd = decibelPx.volume24hUsd || (price * 45000);
       }
+    } else if (agentState.markets[sym]?.markPrice && agentState.markets[sym].markPrice > 0) {
+      // Keep last known authoritative Decibel price during transient feed hiccups to prevent price ping-pong
+      price = agentState.markets[sym].markPrice;
+      oraclePrice = agentState.markets[sym].oraclePrice || price;
     } else if (item && item.lastPrice > 0) {
       price = item.lastPrice;
       oraclePrice = item.lastPrice;
@@ -2437,6 +2441,10 @@ function triggerBackgroundOnChainSync(): void {
             partialRealizedPnlUsd: found.partialRealizedPnlUsd,
             lifecycleEvents: found.lifecycleEvents || [],
             exitSummary: found.exitSummary || '',
+            entry_indicators: found.entryIndicators || null,
+            entry_snapshot: found.entrySnapshot || (found.entryIndicators ? { ...found.entryIndicators, trapValidation: found.trapValidation, strategyAttribution: found.strategyAttribution } : null),
+            trapValidation: found.trapValidation || found.entrySnapshot?.trapValidation || null,
+            strategyAttribution: found.strategyAttribution || null,
           };
         }
       }
@@ -2456,11 +2464,23 @@ function triggerBackgroundOnChainSync(): void {
           entrySnap = telemetry.entry_snapshot;
         }
 
+        const intelSym = String(telemetry.symbol || '').toUpperCase();
+        const liveMkt = intelSym ? agentState.markets?.[intelSym] : undefined;
+        const recentTrap = intelSym
+          ? (agentState.trapShieldEvents || []).find((e: any) => String(e.symbol || '').toUpperCase() === intelSym)
+          : undefined;
+        const resolvedTrap = (telemetry as any).trapValidation || entrySnap?.trapValidation || liveMkt?.trapValidation || recentTrap || null;
+
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({
           ...telemetry,
           strategy_tags: stratTags,
           entry_snapshot: entrySnap,
+          tactical_entry: entrySnap?.tacticalEntry || null,
+          trap_validation: resolvedTrap,
+          market_trap_validation: liveMkt?.trapValidation || recentTrap || null,
+          market_reasons: liveMkt?.reasons || [],
+          intelligence_routing: agentState.intelligenceRouting || null,
           subaccount: config.DECIBEL_SUBACCOUNT_ADDRESS,
         }));
         return;
@@ -2978,11 +2998,11 @@ function triggerBackgroundOnChainSync(): void {
       // Default curated fallback lists per provider
       const fallbackModels: Record<string, Array<{ id: string; name: string; description: string; recommended?: boolean }>> = {
         huggingface: [
-          { id: 'meta-llama/Llama-3.3-70B-Instruct', name: 'meta-llama/Llama-3.3-70B-Instruct', description: '⚡ Recommended · Flagship Llama 3.3 70B', recommended: true },
-          { id: 'Qwen/Qwen2.5-72B-Instruct', name: 'Qwen/Qwen2.5-72B-Instruct', description: '🧠 High Intelligence & Reasoning' },
-          { id: 'mistralai/Mixtral-8x7B-Instruct-v0.1', name: 'mistralai/Mixtral-8x7B-Instruct-v0.1', description: '🔬 Mixtral 8x7B MoE' },
-          { id: 'deepseek-ai/DeepSeek-R1-Distill-Qwen-32B', name: 'deepseek-ai/DeepSeek-R1-Distill-Qwen-32B', description: '🧠 DeepSeek R1 Reasoning Model' },
-          { id: 'google/gemma-2-27b-it', name: 'google/gemma-2-27b-it', description: '💨 Google Gemma 2 27B' },
+          { id: 'deepseek-ai/DeepSeek-V4.1-Flash:cheapest', name: 'deepseek-ai/DeepSeek-V4.1-Flash:cheapest', description: '⚡ Recommended · Fast & Ultra-Low-Cost DeepSeek V4.1 Flash (BYO HF Token)', recommended: true },
+          { id: 'deepseek-ai/DeepSeek-V4-Flash:cheapest', name: 'deepseek-ai/DeepSeek-V4-Flash:cheapest', description: '⚡ DeepSeek V4 Flash 284B MoE' },
+          { id: 'deepseek-ai/DeepSeek-V4-Pro', name: 'deepseek-ai/DeepSeek-V4-Pro', description: '🧠 DeepSeek V4 Pro 1.6T MoE Reasoning (HF Router)' },
+          { id: 'deepseek-ai/DeepSeek-R1-0528', name: 'deepseek-ai/DeepSeek-R1-0528', description: '🧠 DeepSeek R1 CoT Reasoning Model' },
+          { id: 'meta-llama/Llama-3.3-70B-Instruct', name: 'meta-llama/Llama-3.3-70B-Instruct', description: '🚀 Flagship Llama 3.3 70B' },
         ],
         gemini: [
           { id: 'gemini-4-argon', name: 'gemini-4-argon', description: '🚀 Gemini 4 Argon · Next-Gen Institutional Intelligence', recommended: true },

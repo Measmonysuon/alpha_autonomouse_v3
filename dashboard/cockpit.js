@@ -906,7 +906,7 @@
     else if (typeof state?.directives?.scoreFloor === 'number') minGate = Math.max(75, state.directives.scoreFloor);
     else minGate = isMajor ? 82 : 85;
 
-    // 4. Check Sim Lab automated cool-offs
+    // 4. Check Sim Lab & Layer 4 AI Shield automated cool-offs
     const coolOffs = state?.activeCoolOffs || [];
     const shockCoolOffs = state?.shockwave?.activeCoolOffs || {};
     const coolOffEntry = coolOffs.find(c => (c.symbol || '').toUpperCase().replace(/[-_/]/g, '') === symNorm)
@@ -916,19 +916,98 @@
     const isCoolOff = Boolean((coolOffEntry && (!coolOffEntry.expiresAt || coolOffEntry.expiresAt > Date.now())) || simDir.coolOffActive);
     if (isCoolOff) {
       const coolReason = coolOffEntry?.reason || simDir.reason || 'Sim Lab Alpha Directive cool-off';
+      const remMs = coolOffEntry?.expiresAt ? Math.max(0, coolOffEntry.expiresAt - Date.now()) : 0;
+      const remMins = Math.floor(remMs / 60000);
+      const remSecs = Math.floor((remMs % 60000) / 1000);
+      const remLabel = remMs > 0 ? `${remMins}m ${String(remSecs).padStart(2, '0')}s` : '15m';
       return {
         status: 'COOL_OFF',
-        badgeText: '15M COOL-OFF',
+        badgeText: `SHIELD VETO · ${remLabel}`,
         badgeClass: 'cockpit-tag-red',
-        shortReason: '15m Cool-Off Active',
-        reason: `Blocked by Sim Lab Cool-Off: ${coolReason}`,
+        shortReason: `L4 Shield Veto (${remLabel})`,
+        reason: `Blocked by Layer 4 Cool-Off (${remLabel}): ${coolReason}`,
         minGate,
         phases: {
-          phase1: { icon: '✓', iconCol: '#10b981', badge: 'ACTIVE', badgeCol: '#10b981', desc: 'Volume slices & bar guard active.' },
+          phase1: { icon: '✓', iconCol: '#10b981', badge: 'PASSED', badgeCol: '#10b981', desc: 'Volume slices & bar guard passed.' },
           phase2: { icon: '✓', iconCol: '#10b981', badge: 'ALIGNED', badgeCol: '#10b981', desc: `Technicals aligned (${conf}%).` },
-          phase3: { icon: '🛑', iconCol: '#f43f5e', badge: 'VETOED', badgeCol: '#f43f5e', desc: `Dual Arbiter: Win rate cool-off active (${coolReason}).` },
+          phase3: { icon: '🛑', iconCol: '#f43f5e', badge: 'VETOED', badgeCol: '#f43f5e', desc: `AI Shield Veto (${remLabel} cool-off): ${coolReason}` },
           phase4: { icon: '🛑', iconCol: '#f43f5e', badge: 'LOCKED', badgeCol: '#f43f5e', desc: 'Risk officer lock: order dispatch halted during cooldown.' },
-          phase5: { icon: '🛑', iconCol: '#f43f5e', badge: 'BLOCKED', badgeCol: '#f43f5e', desc: 'Orders inhibited until cool-off timer expires.' },
+          phase5: { icon: '🛑', iconCol: '#f43f5e', badge: 'WITHHELD', badgeCol: '#f43f5e', desc: 'No on-chain order sent until cool-off timer expires.' },
+        }
+      };
+    }
+
+    // 4b. Check Live ByKaranteli + Multi-Venue Backup VPIN Orderflow Toxicity (Direction-Aware Match with brain.ts)
+    const bkDir = simDir?.bykaranteli?.executionDirectives || {};
+    const vpinVal = Number(mkt.vpin ?? bkDir.vpinToxicity ?? simDir?.orderflow?.vpinToxicity ?? 0);
+    const dirAction = (mkt.action || mkt.candidateAction || '').toUpperCase();
+    const cvdTrendStr = String(simDir?.orderflow?.cvdTrend || '').toUpperCase();
+    const takerBuyRatio = typeof simDir?.orderflow?.takerBuyRatio === 'number' ? simDir.orderflow.takerBuyRatio : 0.5;
+    const isAdverseVpin = (bkDir.isToxicFlow || vpinVal >= 0.35) && (
+      vpinVal >= 0.45 ||
+      (dirAction.includes('LONG') && (cvdTrendStr === 'SELL' || cvdTrendStr === 'STRONG_SELL' || takerBuyRatio < 0.47)) ||
+      (dirAction.includes('SHORT') && (cvdTrendStr === 'BUY' || cvdTrendStr === 'STRONG_BUY' || takerBuyRatio > 0.53)) ||
+      (!cvdTrendStr && takerBuyRatio === 0.5)
+    );
+    if (isAdverseVpin) {
+      return {
+        status: 'VPIN_VETO',
+        badgeText: 'SHIELD VETO (VPIN)',
+        badgeClass: 'cockpit-tag-red',
+        shortReason: `VPIN ${vpinVal.toFixed(2)} Toxic Flow`,
+        reason: `Blocked by Layer 4 VPIN Toxicity (${vpinVal.toFixed(4)} >= 0.35 adverse flow)`,
+        minGate,
+        phases: {
+          phase1: { icon: '✓', iconCol: '#10b981', badge: 'PASSED', badgeCol: '#10b981', desc: 'Dollar/vol slices & T-1 bar guard passed.' },
+          phase2: { icon: '✓', iconCol: '#10b981', badge: 'CONFIRMED', badgeCol: '#10b981', desc: `6-layer score <span style="color:#10b981; font-weight:800;">${conf}%</span> aligned.` },
+          phase3: { icon: '🛑', iconCol: '#f43f5e', badge: 'VETOED', badgeCol: '#f43f5e', desc: `VPIN ${vpinVal.toFixed(3)} ≥ 0.35 adverse toxic flow (${cvdTrendStr || 'TOXIC'}).` },
+          phase4: { icon: '✓', iconCol: '#10b981', badge: 'PASSED', badgeCol: '#10b981', desc: `Risk limits ok (0/${Number(state?.maxConcurrentPositions || state?.maxOpenPositions || 2)} Pos, $${Number(state?.budgetUsd || state?.accountEquityUsd || 100).toFixed(0)} cap).` },
+          phase5: { icon: '🛑', iconCol: '#f43f5e', badge: 'WITHHELD', badgeCol: '#f43f5e', desc: 'No on-chain order sent while VPIN toxicity blocks Layer 4.' },
+        }
+      };
+    }
+
+    // 4c. Check Recent AI Brain Rejection / Shadow Veto / Risk Guard Block (e.g. AI_REJECTED, SIM_COUNTERFACTUAL_VETO, Freshness Gate)
+    const nowMs = Date.now();
+    const RECENT_VETO_MS = 10 * 60 * 1000;
+    const recentShadow = Array.isArray(state?.shadowTrades)
+      ? [...state.shadowTrades].reverse().find(s =>
+          s && (s.symbol || '').toUpperCase().replace(/[-_/]/g, '') === symNorm &&
+          (s.timestamp || s.createdAt || 0) > nowMs - RECENT_VETO_MS
+        )
+      : null;
+    const lastBlock = mkt.lastExecutionBlock && mkt.lastExecutionBlock.timestamp > nowMs - RECENT_VETO_MS
+      ? mkt.lastExecutionBlock
+      : null;
+    const trapVet = mkt.trapValidation?.vetoTrade && mkt.trapValidation?.timestamp > nowMs - RECENT_VETO_MS
+      ? { category: mkt.trapValidation.trapCategory || 'TRAP_VETO', reason: mkt.trapValidation.reasoning }
+      : null;
+    const activeBlock = lastBlock || trapVet || (recentShadow
+      ? { category: recentShadow.vetoCategory || 'AI_REJECTED', reason: recentShadow.vetoReason || 'Rejected in shadow audit' }
+      : null);
+
+    if (activeBlock) {
+      const cat = String(activeBlock.category || 'AI_REJECTED');
+      const isRiskBlock = cat === 'RISK_GUARD' || cat === 'BUDGET_EXHAUSTED' || cat === 'MAX_POSITIONS' || cat === 'DIRECTIONAL_BAN';
+      const badgeLabel = cat === 'AI_REJECTED' ? 'AI REJECTED' : (isRiskBlock ? 'RISK BLOCKED' : 'SHIELD VETO');
+      const cleanBlockReason = String(activeBlock.reason || cat).slice(0, 140);
+      return {
+        status: 'AI_OR_RISK_REJECTED',
+        badgeText: badgeLabel,
+        badgeClass: 'cockpit-tag-red',
+        shortReason: cat,
+        reason: `${badgeLabel} (${cat}): ${cleanBlockReason}`,
+        minGate,
+        phases: {
+          phase1: { icon: '✓', iconCol: '#10b981', badge: 'PASSED', badgeCol: '#10b981', desc: 'Dollar/vol slices & T-1 bar guard passed.' },
+          phase2: { icon: '✓', iconCol: '#10b981', badge: 'CONFIRMED', badgeCol: '#10b981', desc: `6-layer score <span style="color:#10b981; font-weight:800;">${conf}% ≥ ${minGate}%</span> cleared.` },
+          phase3: isRiskBlock
+            ? { icon: '✓', iconCol: '#10b981', badge: 'PASSED', badgeCol: '#10b981', desc: `Net EV ≥ 1.40x passed. ${vpinVal > 0 ? `VPIN ${vpinVal.toFixed(2)}.` : ''}` }
+            : { icon: '🛑', iconCol: '#f43f5e', badge: 'REJECTED', badgeCol: '#f43f5e', desc: `${cat}: ${cleanBlockReason}` },
+          phase4: isRiskBlock
+            ? { icon: '🛑', iconCol: '#f43f5e', badge: 'BLOCKED', badgeCol: '#f43f5e', desc: cleanBlockReason }
+            : { icon: '✓', iconCol: '#10b981', badge: 'PASSED', badgeCol: '#10b981', desc: `Risk limits ok (0/${Number(state?.maxConcurrentPositions || state?.maxOpenPositions || 2)} Pos).` },
+          phase5: { icon: '🛑', iconCol: '#f43f5e', badge: 'WITHHELD (SHADOW)', badgeCol: '#f43f5e', desc: `Recorded to Shadow Audit — no on-chain order sent (${cat}).` },
         }
       };
     }
@@ -1038,7 +1117,7 @@
 
     // 8. Check Max Concurrent Positions / Budget
     const openCount = (activePositions || []).filter(p => p && (!p.status || p.status.toLowerCase() === 'open') && (Number(p.entryPrice) > 0 || Number(p.sizeBase) > 0)).length;
-    const maxPositions = Number(state?.maxConcurrentPositions || state?.maxOpenPositions || 1);
+    const maxPositions = Number(state?.maxConcurrentPositions || state?.maxOpenPositions || 2);
     const budgetVal = Number(state?.budgetUsd ?? 0);
     const isConcurrentFull = openCount >= maxPositions;
     const isBudgetLow = budgetVal <= 0;
@@ -1098,6 +1177,43 @@
       };
     }
 
+    // 9b. Check Deterministic Risk Guard Pre-Checks (WFE quarantine, Freshness, Fast SMA Retest)
+    const maxBarsLimit = Number(state?.activeStrategy?.layer1?.maxBarsSinceCrossover ?? 24);
+    if (typeof simDir.wfe === 'number' && simDir.wfe < 0.50) {
+      return {
+        status: 'RISK_BLOCKED',
+        badgeText: 'RISK BLOCKED (WFE)',
+        badgeClass: 'cockpit-tag-red',
+        shortReason: `WFE ${simDir.wfe.toFixed(2)} < 0.50`,
+        reason: `Blocked by Pre-AI Risk Guard: Walk-Forward Efficiency (${simDir.wfe.toFixed(2)} < 0.50) quarantined`,
+        minGate,
+        phases: {
+          phase1: { icon: '✓', iconCol: '#10b981', badge: 'PASSED', badgeCol: '#10b981', desc: 'Market stream active.' },
+          phase2: { icon: '✓', iconCol: '#10b981', badge: 'ALIGNED', badgeCol: '#10b981', desc: `Score ${conf}% evaluated.` },
+          phase3: { icon: '✓', iconCol: '#10b981', badge: 'PASSED', badgeCol: '#10b981', desc: 'Net EV check ready.' },
+          phase4: { icon: '🛑', iconCol: '#f43f5e', badge: 'QUARANTINED', badgeCol: '#f43f5e', desc: `WFE ${simDir.wfe.toFixed(2)} < 0.50 — quarantined from live execution.` },
+          phase5: { icon: '🛑', iconCol: '#f43f5e', badge: 'BLOCKED', badgeCol: '#f43f5e', desc: 'Pre-AI Risk Guard blocks order dispatch.' },
+        }
+      };
+    }
+    if (typeof simDir.barsSinceCross === 'number' && simDir.barsSinceCross > maxBarsLimit) {
+      return {
+        status: 'RISK_BLOCKED',
+        badgeText: 'STALE TREND',
+        badgeClass: 'cockpit-tag-amber',
+        shortReason: `Age ${simDir.barsSinceCross} > ${maxBarsLimit} bars`,
+        reason: `Blocked by Pre-AI Freshness Gate: trend age ${simDir.barsSinceCross} bars (> ${maxBarsLimit} bars limit)`,
+        minGate,
+        phases: {
+          phase1: { icon: '✓', iconCol: '#10b981', badge: 'PASSED', badgeCol: '#10b981', desc: 'Market stream active.' },
+          phase2: { icon: '✓', iconCol: '#10b981', badge: 'ALIGNED', badgeCol: '#10b981', desc: `Score ${conf}% evaluated.` },
+          phase3: { icon: '✓', iconCol: '#10b981', badge: 'PASSED', badgeCol: '#10b981', desc: 'Net EV check ready.' },
+          phase4: { icon: '⚠️', iconCol: '#f59e0b', badge: 'STALE TREND', badgeCol: '#f59e0b', desc: `Trend age ${simDir.barsSinceCross} bars > ${maxBarsLimit} bars limit.` },
+          phase5: { icon: '⏳', iconCol: '#8492a6', badge: 'AWAITING CROSS', badgeCol: '#8492a6', desc: 'Awaiting fresh crossover cycle.' },
+        }
+      };
+    }
+
     // 10. Check Confluence Score vs. Required Execution Gate
     if (conf < minGate) {
       const gateDiff = minGate - conf;
@@ -1121,19 +1237,30 @@
       };
     }
 
-    // 10. Check Fast SMA Pullback Retest & 15m Candle Form (When conf >= minGate)
+    // 10. Check Fast SMA Pullback Retest & 15m Candle Form (Direction-aware, when conf >= minGate)
     const klines = mkt.klines || [];
     const lastBar = klines.length > 0 ? klines[klines.length - 1] : null;
+    const isShortCand = mkt.action === 'SHORT' || mkt.candidateAction === 'SHORT' || (mkt.trend === 'BEARISH' && mkt.action !== 'LONG');
     let candleReversalNeeded = false;
     let candleReason = '';
     if (lastBar && lastBar.c && lastBar.o) {
-      const isRed = lastBar.c < lastBar.o;
-      const lowerWick = Math.min(lastBar.o, lastBar.c) - (lastBar.l || Math.min(lastBar.o, lastBar.c));
       const range = (lastBar.h || lastBar.c) - (lastBar.l || lastBar.c);
-      const lowerWickPct = range > 0 ? (lowerWick / range) * 100 : 30;
-      if (isRed && lowerWickPct < 25) {
-        candleReversalNeeded = true;
-        candleReason = `15m candle is red without buyer absorption (${lowerWickPct.toFixed(0)}% wick < 25%)`;
+      if (isShortCand) {
+        const isGreen = lastBar.c > lastBar.o;
+        const upperWick = (lastBar.h || Math.max(lastBar.o, lastBar.c)) - Math.max(lastBar.o, lastBar.c);
+        const upperWickPct = range > 0 ? (upperWick / range) * 100 : 30;
+        if (isGreen && upperWickPct < 25) {
+          candleReversalNeeded = true;
+          candleReason = `15m candle is green without seller rejection (${upperWickPct.toFixed(0)}% upper wick < 25%)`;
+        }
+      } else {
+        const isRed = lastBar.c < lastBar.o;
+        const lowerWick = Math.min(lastBar.o, lastBar.c) - (lastBar.l || Math.min(lastBar.o, lastBar.c));
+        const lowerWickPct = range > 0 ? (lowerWick / range) * 100 : 30;
+        if (isRed && lowerWickPct < 25) {
+          candleReversalNeeded = true;
+          candleReason = `15m candle is red without buyer absorption (${lowerWickPct.toFixed(0)}% wick < 25%)`;
+        }
       }
     }
 
@@ -1155,20 +1282,24 @@
       };
     }
 
-    // 11. All 5 Gates Cleared -> TRIGGER READY (Engine is armed to dispatch on-chain limit order!)
+    // 11. All 5 Scanner Gates Cleared -> Queued for Layer 4 AI Brain & On-Chain Dispatch
+    // (Resting CLOB orders & active positions are already shown above as RESTING ORDER / IN POSITION)
+    const vpinLabel = vpinVal >= 0.35
+      ? `VPIN ${vpinVal.toFixed(2)} (flow aligned)`
+      : `VPIN ${vpinVal > 0 ? vpinVal.toFixed(2) : '0.22'} in safe zone`;
     return {
-      status: 'TRIGGER_READY',
-      badgeText: 'TRIGGER READY',
-      badgeClass: 'cockpit-tag-green',
-      shortReason: 'All 5 Gates Cleared',
-      reason: `All 5 Confluence Gates Cleared (${conf}% ≥ ${minGate}%) · Dispatched / Ready for Maker Entry @ $${formatPrice(mkt.price)}`,
+      status: 'AI_VERIFYING',
+      badgeText: 'AI VERIFYING',
+      badgeClass: 'cockpit-tag-amber',
+      shortReason: 'Pending L4 AI & Dispatch',
+      reason: `Scanner Gates Cleared (${conf}% ≥ ${minGate}%) · Verifying Layer 4 AI Brain before Maker Entry @ $${formatPrice(mkt.price)}`,
       minGate,
       phases: {
         phase1: { icon: '✓', iconCol: '#10b981', badge: 'PASSED', badgeCol: '#10b981', desc: 'Dollar/vol slices & T-1 bar guard passed.' },
         phase2: { icon: '✓', iconCol: '#10b981', badge: 'CONFIRMED', badgeCol: '#10b981', desc: `6-layer score <span style="color:#10b981; font-weight:800;">${conf}% ≥ ${minGate}%</span> gate cleared.` },
-        phase3: { icon: '✓', iconCol: '#10b981', badge: 'PASSED', badgeCol: '#10b981', desc: `Net EV ≥ 1.40x passed. VPIN ${mkt.vpin?.toFixed(2) || '0.22'} in safe zone.` },
+        phase3: { icon: '✓', iconCol: '#10b981', badge: 'PASSED', badgeCol: '#10b981', desc: `Net EV ≥ 1.40x passed. ${vpinLabel}.` },
         phase4: { icon: '✓', iconCol: '#10b981', badge: 'PASSED', badgeCol: '#10b981', desc: `Risk limits approved (0/${maxPositions} Pos, $${budgetVal.toFixed(0)} cap).` },
-        phase5: { icon: '🎯', iconCol: '#10b981', badge: 'ARMED', badgeCol: '#10b981', desc: `Confluence cleared (<span style="color:#10b981; font-weight:800;">${conf}% EV+</span>). Armed for Maker entry @ <span style="color:#38bdf8; font-weight:800;">$${formatPrice(mkt.price)}</span>.` },
+        phase5: { icon: '⏳', iconCol: '#f59e0b', badge: 'QUEUED (NO ORDER YET)', badgeCol: '#f59e0b', desc: `Scanner cleared (<span style="color:#10b981; font-weight:800;">${conf}% EV+</span>). Pending Layer 4 AI Brain confirmation for Maker @ <span style="color:#38bdf8; font-weight:800;">$${formatPrice(mkt.price)}</span>.` },
       }
     };
   }

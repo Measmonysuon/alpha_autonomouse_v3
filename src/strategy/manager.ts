@@ -45,6 +45,9 @@ export interface SimStrategyDirectives {
   layer2?: any;
   layer3?: any;
   layer4?: any;
+  layer5?: any;
+  exitPolicy?: any;
+  harvestPolicy?: any;
   dynamicScoreFloor?: number;
   overallWinRatePct?: number;
   enforcePostOnly?: boolean;
@@ -317,21 +320,26 @@ export function applySimStrategyDirectives(strat: SimStrategyDirectives): void {
       layer4: strat.layer4 || strat.fullStrategy?.layer4 || baseTemplate.layer4,
       layer5: {
         ...(strat.fullStrategy?.layer5 || baseTemplate.layer5),
+        ...(strat.layer5 || {}),
         enabled: true,
-        minConfidenceGate: strat.minConfidenceGate ?? 75,
-        leverage: strat.leverage ?? 4,
-        minAllocPct: strat.minAllocPct ?? 20,
-        maxAllocPct: strat.maxAllocPct ?? 35,
-        minMarginUsd: Math.max(80, Number(strat.minMarginUsd ?? strat.fullStrategy?.layer5?.minMarginUsd ?? 80)),
-        minRiskRewardRatio: strat.minRiskRewardRatio ?? 2.5,
-        tp1CloseRatio: strat.tp1CloseRatio ?? 0.5,
-        stagnationTimeStopBars: strat.stagnationTimeStopBars ?? 8,
-        enforcePostOnly: strat.enforcePostOnly ?? true,
-        makerFillTimeoutMs: strat.makerFillTimeoutMs ?? 25000,
-        allowTakerFallback: strat.allowTakerFallback ?? false,
-      fastSmaTrailingStopEnabled: true,
-      fastSmaTrailingBufferPct: 0.15,
-    },
+        minConfidenceGate: strat.minConfidenceGate ?? strat.layer5?.minConfidenceGate ?? 75,
+        leverage: strat.leverage ?? strat.layer5?.leverage ?? 4,
+        minAllocPct: strat.minAllocPct ?? strat.layer5?.minAllocPct ?? 20,
+        maxAllocPct: strat.maxAllocPct ?? strat.layer5?.maxAllocPct ?? 35,
+        minMarginUsd: Math.max(80, Number(strat.minMarginUsd ?? strat.layer5?.minMarginUsd ?? strat.fullStrategy?.layer5?.minMarginUsd ?? 80)),
+        minRiskRewardRatio: strat.minRiskRewardRatio ?? strat.layer5?.minRiskRewardRatio ?? 2.5,
+        tp1CloseRatio: strat.tp1CloseRatio ?? strat.layer5?.tp1CloseRatio ?? 0.30,
+        dynamicTakeProfit1R: strat.dynamicTakeProfit1R ?? strat.layer5?.dynamicTakeProfit1R,
+        dynamicTakeProfit2R: strat.layer5?.dynamicTakeProfit2R,
+        stagnationTimeStopBars: strat.stagnationTimeStopBars ?? strat.layer5?.stagnationTimeStopBars ?? 8,
+        enforcePostOnly: strat.enforcePostOnly ?? strat.layer5?.enforcePostOnly ?? true,
+        makerFillTimeoutMs: strat.makerFillTimeoutMs ?? strat.layer5?.makerFillTimeoutMs ?? 25000,
+        allowTakerFallback: strat.allowTakerFallback ?? strat.layer5?.allowTakerFallback ?? false,
+        fastSmaTrailingStopEnabled: strat.layer5?.fastSmaTrailingStopEnabled ?? true,
+        fastSmaTrailingBufferPct: strat.layer5?.fastSmaTrailingBufferPct ?? 0.15,
+        ...(strat.exitPolicy || strat.harvestPolicy ? { harvestPolicy: strat.exitPolicy || strat.harvestPolicy } : {}),
+      },
+      ...(strat.exitPolicy || strat.harvestPolicy ? { harvestPolicy: strat.exitPolicy || strat.harvestPolicy } : {}),
     };
     if (existingIdx >= 0) {
       simStrategiesCache[existingIdx] = updatedStrat;
@@ -475,6 +483,16 @@ export function applySimPairDirectives(directives: Record<string, any>): void {
         ...(typeof dir.priceVsFastSmaPct === 'number' ? { priceVsFastSmaPct: dir.priceVsFastSmaPct } : {}),
         ...(typeof dir.trailingStopLong === 'number' ? { trailingStopLong: dir.trailingStopLong } : {}),
         ...(typeof dir.trailingStopShort === 'number' ? { trailingStopShort: dir.trailingStopShort } : {}),
+        ...(typeof dir.exit3FastSma === 'number' ? { exit3FastSma: dir.exit3FastSma } : {}),
+        ...(typeof dir.exit3SlowSma === 'number' ? { exit3SlowSma: dir.exit3SlowSma } : {}),
+        ...(typeof dir.gap30Price === 'number' ? { gap30Price: dir.gap30Price } : {}),
+        ...(typeof dir.gap50Price === 'number' ? { gap50Price: dir.gap50Price } : {}),
+        ...(dir.exitMode ? { exitMode: dir.exitMode } : {}),
+        ...(typeof dir.tier1CloseRatio === 'number' ? { tier1CloseRatio: dir.tier1CloseRatio } : {}),
+        ...(typeof dir.noFixedTp === 'boolean' ? { noFixedTp: dir.noFixedTp } : {}),
+        ...(typeof dir.exit50CloseEnabled === 'boolean' ? { exit50CloseEnabled: dir.exit50CloseEnabled } : {}),
+        ...(typeof dir.pureRobustIslandExit === 'boolean' ? { pureRobustIslandExit: dir.pureRobustIslandExit } : {}),
+        ...(typeof dir.allowDiscretionaryHarvest === 'boolean' ? { allowDiscretionaryHarvest: dir.allowDiscretionaryHarvest } : {}),
         ...(dir.executionProfile ? { executionProfile: dir.executionProfile } : {}),
         updatedAt: Date.now(),
       };

@@ -19,7 +19,7 @@ import { portfolioHarvester } from './engine/harvester';
 import { startApiServer, agentState, registerScanTrigger, seedMarketsForPairs, broadcastState, DEFAULT_PAIR_PRICES } from './api-server';
 import { getSimPairDirective, getPairOverrides, isSimLabConnected } from './strategy/manager';
 import { evaluateAITrapShield, AITrapValidationResult } from './ai/trap-validator';
-import { cleanImmunityReason } from './risk/guard';
+import { cleanImmunityReason, riskGuard } from './risk/guard';
 import { startSimPipelineConsumer, stopSimPipelineConsumer } from './pipeline/sim-consumer';
 import { startTelemetryFeeder, stopTelemetryFeeder } from './pipeline/telemetry-feeder';
 import { onChainPipeline } from './pipeline/onchain-sync-pipeline';
@@ -33,6 +33,8 @@ let isRunning = false;
 let isCycleRunning = false;
 let mainLoopTimer: NodeJS.Timeout | null = null;
 let positionPollTimer: NodeJS.Timeout | null = null;
+const aiRejectedCooldowns = new Map<string, number>();
+const AI_REJECTED_COOLDOWN_MS = 10 * 60 * 1000; // 10m cooldown after AI_REJECTED per symbol+direction
 let cycleCount = 0;
 
 // Per-pair 1h kline cache with TTL — refreshed every 5 minutes in background
@@ -143,9 +145,10 @@ async function runTradingCycle(): Promise<void> {
             ? klines[klines.length - 1].close
             : 0;
 
-          const onChainPx = (mcpPrice?.markPrice && mcpPrice.markPrice > 0)
-            ? mcpPrice.markPrice
-            : (decibelPriceFeed.getPrice(symbol)?.markPrice || 0);
+          const feedPx = decibelPriceFeed.getPrice(symbol, 20000)?.markPrice || 0;
+          const onChainPx = feedPx > 0
+            ? feedPx
+            : ((mcpPrice?.markPrice && mcpPrice.markPrice > 0) ? mcpPrice.markPrice : 0);
 
           const existingPx = existingMkt?.markPrice;
           let currentPrice = onChainPx > 0
@@ -489,6 +492,26 @@ async function runTradingCycle(): Promise<void> {
             return;
           }
 
+          // Pre-AI deterministic Risk Guard & AI_REJECTED cooldown check
+          const aiCooldownKey = `${symKey}:${signal.action}`;
+          const cooldownUntil = aiRejectedCooldowns.get(aiCooldownKey) || 0;
+          if (Date.now() < cooldownUntil) {
+            logger.debug(`[${symbol}] AI_REJECTED cooldown active (${Math.ceil((cooldownUntil - Date.now()) / 60000)}m remaining). Skipping AI re-verification.`);
+            return;
+          }
+          const preBlock = riskGuard.preCheckDeterministicGates(signal);
+          if (preBlock) {
+            if (agentState.markets[symbol]) {
+              (agentState.markets[symbol] as any).lastExecutionBlock = {
+                category: preBlock.category,
+                reason: preBlock.reason,
+                timestamp: Date.now(),
+              };
+            }
+            logger.info(`🛡️ [PRE-AI RISK GUARD] ${symbol} ${signal.action} skipped AI verifying: ${preBlock.reason}`);
+            return;
+          }
+
           logger.info(
             `🎯 [SETUP DETECTED] ${symbol} ${signal.action} Triggered! ` +
             `SMA Alignment: ${signal.indicators.smaAlignment || 'NEUTRAL'} | SMA Cross: ${signal.indicators.smaCrossover || signal.indicators.emaCrossover} | ` +
@@ -594,8 +617,27 @@ async function runTradingCycle(): Promise<void> {
               return;
             }
 
+            const liveTrapValidation = agentState.markets[symbol]?.trapValidation || trapVal || {
+              timestamp: Date.now(),
+              symbol,
+              candidateAction: signal.action,
+              signalConfidence: signal.confidence,
+              verdict: 'REAL_MOVE',
+              trapCategory: 'NONE',
+              vetoTrade: false,
+              confidence: aiEval.confidenceScore,
+              convictionBonus: aiEval.convictionBonus || 0,
+              reasoning: aiEval.reasoning,
+              modelUsed: `${aiEval.provider.toUpperCase()} (${(aiEval as any).model || aiEval.role || 'AI Brain'})`,
+            };
+            (signal as any).trapValidation = liveTrapValidation;
+            (signal as any).marketTelemetry = agentState.markets[symbol];
+
             const execResult = await tradeExecutor.executeTrade(signal, aiEval);
             if (execResult.success && execResult.trade) {
+              if (agentState.markets[symbol]) {
+                delete (agentState.markets[symbol] as any).lastExecutionBlock;
+              }
               logger.info(`✨ [TRADE FILLED] ${execResult.trade.symbol} ${execResult.trade.action} active!`);
             } else {
               logger.warn(`⚠️ [TRADE BLOCKED] ${execResult.error}`);
@@ -608,6 +650,13 @@ async function runTradingCycle(): Promise<void> {
                 ? 'DIRECTIONAL_BAN'
                 : 'RISK_GUARD';
 
+              if (agentState.markets[symbol]) {
+                (agentState.markets[symbol] as any).lastExecutionBlock = {
+                  category: vetoCategory,
+                  reason: execResult.error || 'Blocked by Pre-Trade Risk Guard',
+                  timestamp: Date.now(),
+                };
+              }
               tradeExecutor.recordShadowTrade({
                 symbol,
                 action: signal.action,
@@ -620,6 +669,14 @@ async function runTradingCycle(): Promise<void> {
               });
             }
           } else {
+            aiRejectedCooldowns.set(`${symKey}:${signal.action}`, Date.now() + AI_REJECTED_COOLDOWN_MS);
+            if (agentState.markets[symbol]) {
+              (agentState.markets[symbol] as any).lastExecutionBlock = {
+                category: aiEval.trapCategory || 'AI_REJECTED',
+                reason: aiEval.reasoning || 'Rejected by AI Brain confidence/sentiment filter',
+                timestamp: Date.now(),
+              };
+            }
             tradeExecutor.recordShadowTrade({
               symbol,
               action: signal.action,

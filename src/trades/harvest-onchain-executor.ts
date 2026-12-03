@@ -139,10 +139,12 @@ export class HarvestOnChainExecutor {
         let beFloor: number | undefined;
         if (req.adjustStopLossToBe) {
           const buffer = req.beBufferPct ?? 0.003; // default +0.30%
-          beFloor = Number((isLong
+          const rawBe = isLong
             ? trade.entryPrice * (1 + buffer)
-            : trade.entryPrice * (1 - buffer)
-          ).toFixed(4));
+            : trade.entryPrice * (1 - buffer);
+          const ref = Math.abs(trade.entryPrice || rawBe);
+          const dec = ref >= 1000 ? 2 : ref >= 1 ? 4 : ref >= 0.05 ? 5 : ref >= 0.001 ? 6 : 8;
+          beFloor = Number(rawBe.toFixed(dec));
           trade.stopLoss = beFloor;
           trade.softRatchetPrice = beFloor;
           trade.breakevenMoved = true;

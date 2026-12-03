@@ -105,9 +105,31 @@ export interface AlphaBundleResponse {
     layer2: any;
     layer3: any;
     layer4: any;
+    layer5?: any;
+    exitPolicy?: any;
+    harvestPolicy?: any;
     dynamicScoreFloor: number;
     minMarginUsd?: number;
   };
+  exitPolicy?: any;
+  positionExitTargets?: Record<string, {
+    symbol: string;
+    tradeId?: string;
+    side: 'LONG' | 'SHORT';
+    exitMode: 'SMA_DYNAMIC_GAP' | 'FIXED_RR' | 'CONFLUENCE_SCORE' | 'VOLATILITY_ATR_TRAIL';
+    tier1Price?: number;
+    tier2Price?: number;
+    gap30Price?: number;
+    gap50Price?: number;
+    fastSma?: number;
+    slowSma?: number;
+    fastPeriod?: number;
+    slowPeriod?: number;
+    tier1CloseRatio: number;
+    beFloorPrice: number;
+    allowDiscretionaryHarvest: boolean;
+    source: string;
+  }>;
   harvester?: {
     active: boolean;
     vulnerabilityHarvestThreshold: number; // Tailored to client equity & regime (e.g. 55-75)
@@ -478,6 +500,10 @@ export async function fetchAlphaBundle(): Promise<AlphaBundleResponse | null> {
         layer2: flags.syncIndicators ? bundle.strategy.layer2 : undefined,
         layer3: flags.syncIndicators ? bundle.strategy.layer3 : undefined,
         layer4: bundle.strategy.layer4,
+        layer5: bundle.strategy.layer5,
+        exitPolicy: bundle.exitPolicy || bundle.strategy.exitPolicy || bundle.strategy.harvestPolicy,
+        harvestPolicy: bundle.strategy.harvestPolicy || bundle.exitPolicy,
+        fullStrategy: (bundle.strategy as any).fullStrategy,
         dynamicScoreFloor: bundle.strategy.dynamicScoreFloor,
         minMarginUsd: Math.max(80, bundle.strategy.minMarginUsd || 80),
         overallWinRatePct: bundle.learning?.overallWinRatePct,

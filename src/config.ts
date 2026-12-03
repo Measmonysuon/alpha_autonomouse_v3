@@ -1000,7 +1000,6 @@ export const DEFAULT_SIMLAB_CANDIDATE_URLS: string[] = [
   'http://127.0.0.1:4000',
   'http://localhost:4000',
   'https://simlab.measmony.me',
-  'http://192.168.100.21:4000',
 ];
 
 /**

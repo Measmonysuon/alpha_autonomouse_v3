@@ -570,7 +570,12 @@ export class SimLabSuperchargeClient {
             config.OPERATING_MODE = 'SIMLAB_SUPERCHARGED';
             this.consecutiveFailures = 0;
             logger.info(`⚡ [SIM LAB SUPERCHARGED] Authenticated pipeline connected to ${candUrl}!`);
-            this.applyBundleDirectives(bundleRes.data);
+            const rawBundle = bundleRes.data?.bundle || bundleRes.data;
+            this.applyBundleDirectives(rawBundle);
+            try {
+              const { setSyncedBundle } = require('../pipeline/sim-consumer');
+              setSyncedBundle(rawBundle);
+            } catch {}
             this.startHeartbeat();
             return true;
           } else if (bundleRes.data.success === false) {
@@ -726,11 +731,13 @@ export class SimLabSuperchargeClient {
         description: bundle.strategy.description,
         strategyDescription: bundle.strategy.description,
         author: bundle.strategy.author,
+        targetAssets: bundle.strategy.targetAssets || (bundle as any).liveTargetAssets,
         fullStrategy: bundle.strategy.fullStrategy,
         minConfidenceGate: bundle.strategy.minConfidenceGate,
         leverage: safeLeverage,
         minAllocPct: bundle.strategy.minAllocPct,
         maxAllocPct: safeMaxAlloc,
+        minMarginUsd: bundle.strategy.minMarginUsd,
         minRiskRewardRatio: bundle.strategy.minRiskRewardRatio,
         tp1CloseRatio: bundle.strategy.tp1CloseRatio,
         dynamicTakeProfit1R: (bundle.strategy as any).dynamicTakeProfit1R ?? bundle.strategy.minRiskRewardRatio,
@@ -743,6 +750,9 @@ export class SimLabSuperchargeClient {
         layer2: this.featureFlags.syncIndicators ? bundle.strategy.layer2 : undefined,
         layer3: this.featureFlags.syncIndicators ? bundle.strategy.layer3 : undefined,
         layer4: bundle.strategy.layer4,
+        layer5: bundle.strategy.layer5,
+        exitPolicy: bundle.exitPolicy || bundle.strategy.exitPolicy || bundle.strategy.harvestPolicy,
+        harvestPolicy: bundle.strategy.harvestPolicy || bundle.exitPolicy,
         dynamicScoreFloor: bundle.strategy.dynamicScoreFloor,
         overallWinRatePct: bundle.strategy.overallWinRatePct ?? bundle.learning?.overallWinRatePct,
       });
@@ -770,6 +780,19 @@ export class SimLabSuperchargeClient {
                 smaAlignment: rw.smaAlignment,
                 wfe: rw.wfe,
                 robustScore: rw.robustScore,
+                priceRetestLong: rw.priceRetestLong,
+                priceRetestShort: rw.priceRetestShort,
+                retestLimitLong: rw.retestLimitLong,
+                retestLimitShort: rw.retestLimitShort,
+                trailingStopLong: rw.trailingStopLong,
+                trailingStopShort: rw.trailingStopShort,
+                priceVsFastSmaPct: rw.priceVsFastSmaPct,
+                exit3FastSma: rw.exit3FastSma,
+                exit3SlowSma: rw.exit3SlowSma,
+                exit3GapDist: rw.exit3GapDist,
+                gap30Price: rw.exit3Target30 ?? dir.gap30Price,
+                gap50Price: rw.exit3Target50 ?? dir.gap50Price,
+                makerFillTimeoutMs: rw.makerFillTimeoutMs ?? dir.makerFillTimeoutMs,
               } : {}),
               ...(typeof dir.maxLeverage === 'number' ? { maxLeverage: Math.min(dir.maxLeverage, clientMaxLev) } : {}),
             };
@@ -781,6 +804,11 @@ export class SimLabSuperchargeClient {
       if (bundle.harvester && typeof bundle.harvester === 'object') {
         applySimHarvesterCalibration(bundle.harvester);
       }
+
+      try {
+        const { setSyncedBundle } = require('../pipeline/sim-consumer');
+        setSyncedBundle(bundle);
+      } catch {}
     }
 
     // Cache learning bundle for Feature 4: Counterfactual Shadow Advisory
@@ -952,6 +980,12 @@ export class SimLabSuperchargeClient {
           leverage: t.leverage,
           takeProfit: t.takeProfit,
           stopLoss: t.stopLoss,
+          hardStopLoss: t.hardStopLoss,
+          peakPrice: t.peakPrice,
+          atr: t.atr,
+          harvest30Done: Boolean(t.harvest30Done),
+          breakevenMoved: Boolean(t.breakevenMoved),
+          noFixedTp: Boolean(t.noFixedTp),
           dynamicTakeProfit: hPos?.dynamicTakeProfit || t.takeProfit,
           dynamicStopLoss: hPos?.dynamicStopLoss || t.stopLoss,
           distanceToTpPct: hPos?.distanceToTpPct || 0,
@@ -965,6 +999,62 @@ export class SimLabSuperchargeClient {
           openedAt: t.openedAt,
         };
       }),
+
+      // ── Live Authoritative Decibel Prices & Raw OHLCV Relay (Zero-Compute Client) ──
+      marketPrices: (() => {
+        const pricesOut: Record<string, number> = {};
+        try {
+          const rawMap = standaloneEngine.getAllRawCandlesMap();
+          for (const [sym, bars] of rawMap.entries()) {
+            const lastClose = bars?.[bars.length - 1]?.close;
+            if (typeof lastClose === 'number' && lastClose > 0) pricesOut[sym] = lastClose;
+          }
+        } catch {}
+        return Object.keys(pricesOut).length > 0 ? pricesOut : undefined;
+      })(),
+      rawMarketCandles: (() => {
+        const candlesOut: Record<string, any[]> = {};
+        try {
+          const { getPairRollingDirectives } = require('../pipeline/sim-consumer');
+          const { getSimPairDirective } = require('../strategy/manager');
+          const rawMap = standaloneEngine.getAllRawCandlesMap();
+          const seen = new Set<string>();
+          const candidates = [
+            ...openTrades.map((t) => t.symbol.replace('-', '/').toUpperCase()),
+            ...Array.from(rawMap.keys()),
+          ];
+          const fillCandles = (priorityOnly: boolean, maxCount: number) => {
+            for (const sym of candidates) {
+              if (candlesOut[sym] || Object.keys(candlesOut).length >= maxCount) continue;
+              const bars = rawMap.get(sym);
+              if (!Array.isArray(bars) || bars.length < 35) continue;
+              const liveClose = bars[bars.length - 1]?.close || 0;
+              const isOpenSym = openTrades.some((t) => t.symbol.replace('-', '/').toUpperCase() === sym);
+              const rw = getPairRollingDirectives(sym);
+              const pairDir = getSimPairDirective(sym);
+              const simFast = rw?.currentFastSma ?? pairDir?.currentFastSma ?? 0;
+              const missingSimSma = !simFast || simFast <= 0;
+              // Detect CEX/DEX asset collisions (e.g., Binance LITUSDT $0.74 vs Decibel LIT/USD $2.91, or KPEPE vs PEPESpot)
+              const isScaleMismatch = Boolean(
+                simFast > 0 && liveClose > 0 &&
+                Math.abs(simFast - liveClose) / liveClose > 0.20
+              );
+              if (priorityOnly) {
+                if (isOpenSym || isScaleMismatch) candlesOut[sym] = bars.slice(-120);
+              } else if (missingSimSma && !seen.has(sym)) {
+                candlesOut[sym] = bars.slice(-120);
+              }
+              seen.add(sym);
+            }
+          };
+          // Pass 1: Open positions & scale mismatches (uncapped priority so collisions like LIT/kPEPE always override)
+          fillCandles(true, 45);
+          // Pass 2: Missing SMAs up to 35 pairs total
+          seen.clear();
+          fillCandles(false, 35);
+        } catch {}
+        return Object.keys(candlesOut).length > 0 ? candlesOut : undefined;
+      })(),
 
       // ── Real Executed Trades / Recent Fills ──
       recentTrades: closedTrades.slice(-20).map((t) => ({

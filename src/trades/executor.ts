@@ -78,6 +78,19 @@ export interface TradeRecord {
   exitReason?: string;
   tx_version?: string;
   entryRationale?: string;
+  postMortemLesson?: string;
+  entryIndicators?: {
+    rsi14?: number;
+    adx14?: number;
+    upperWickPct?: number;
+    lowerWickPct?: number;
+    emaTrend?: string;
+    fastSma?: number;
+    slowSma?: number;
+    vpinToxicity?: number;
+    cvdTrend?: string;
+    orderFlowDelta?: number;
+  };
   strategyTags?: string[];
   hardStopLoss?: number;
   softRatchetPrice?: number;
@@ -100,6 +113,8 @@ export interface TradeRecord {
   unrealizedPnlUsd?: number;
   unrealizedPnlPct?: number;
   isMaker?: boolean;
+  entrySnapshot?: any;
+  trapValidation?: any;
   routing?: string;
   onChainTpSlSecured?: boolean;
   stagnationRatchetApplied?: boolean;
@@ -351,7 +366,31 @@ export class TradeExecutor {
   }
 
   public notifyTradeClosed(trade: TradeRecord): void {
-    const isStopHit = trade.status === 'closed_sl' || (trade.pnlUsd !== undefined && trade.pnlUsd <= -0.30) || (trade.exitReason && trade.exitReason.includes('SL'));
+    const exitUpper = String(trade.exitReason || '').toUpperCase();
+    const isProfitExit =
+      trade.status === 'closed_tp' ||
+      (typeof trade.pnlUsd === 'number' && trade.pnlUsd > 0) ||
+      exitUpper.includes('DYNAMIC_ISLAND') ||
+      exitUpper.includes('HARVEST') ||
+      exitUpper.includes('TRAILING_TP') ||
+      exitUpper.includes('BREAKEVEN') ||
+      exitUpper.includes('RATCHET_TP');
+    const isExplicitSlReason = /\b(SL|STOP_LOSS|SOFT_STOP_LOSS|HARD_STOP_LOSS|ON_CHAIN_SL|ON_CHAIN_SL_HIT|DEFENSIVE_STRUCTURE_BREAK_CUT)\b/.test(exitUpper);
+    const isStopHit = !isProfitExit && (
+      trade.status === 'closed_sl' ||
+      (trade.pnlUsd !== undefined && trade.pnlUsd <= -0.30) ||
+      isExplicitSlReason
+    );
+
+    if (!trade.postMortemLesson) {
+      const ind = trade.entryIndicators;
+      const indNote = ind ? ` (Entry RSI=${ind.rsi14?.toFixed(1) ?? 'N/A'}, UpperWick=${ind.upperWickPct?.toFixed(1) ?? 'N/A'}%, ADX=${ind.adx14?.toFixed(1) ?? 'N/A'})` : '';
+      trade.postMortemLesson = isStopHit
+        ? `Stop-out on ${trade.symbol} ${trade.action} via ${trade.exitReason || trade.status} (${trade.pnlPct?.toFixed(2) ?? 0}% / $${trade.pnlUsd?.toFixed(2) ?? 0})${indNote} under ${trade.regime || 'UNKNOWN'} regime.`
+        : `Closed ${trade.symbol} ${trade.action} via ${trade.exitReason || trade.status} (+$${trade.pnlUsd?.toFixed(2) ?? 0} / ${trade.pnlPct?.toFixed(2) ?? 0}%)${indNote} under ${trade.regime || 'UNKNOWN'} regime.`;
+      this.saveTrades();
+    }
+
     if (isStopHit) {
       const reason = `Stop hit (PnL: $${trade.pnlUsd?.toFixed(2) ?? 'N/A'}, Exit: ${trade.exitReason || trade.status}). 45m post-stop fleet quarantine active.`;
       riskGuard.triggerL4TrapCoolOff(trade.symbol, trade.action, 'STOP_LOSS_REVERSAL', reason, 45);
@@ -634,7 +673,17 @@ export class TradeExecutor {
             opened_at: t.openedAt,
             closed_at: t.closedAt,
             strategy_name: t.strategyName,
+            strategy_tags: t.strategyTags ? JSON.stringify(t.strategyTags) : undefined,
             confidence: t.confidence,
+            entry_rationale: t.entryRationale || t.notes,
+            entry_snapshot: (t.entrySnapshot || t.entryIndicators || t.strategyAttribution || t.trapValidation)
+              ? JSON.stringify({
+                  ...(t.entrySnapshot || {}),
+                  entryIndicators: t.entryIndicators,
+                  strategyAttribution: t.strategyAttribution,
+                  trapValidation: t.trapValidation || t.entrySnapshot?.trapValidation,
+                })
+              : undefined,
             exit_reason: t.exitReason || t.notes,
           });
         } catch { }
@@ -1782,6 +1831,64 @@ export class TradeExecutor {
         lockedStrategyId: (signal.strategyAttribution as any)?.strategyId || directivesAny?.activeStrategyId || 'champion_confirmed_retest_harvest30',
         lockedStrategyName: signal.strategyName || risk.directivesUsed.activeStrategy || 'Robust Island SMA Retest & 30% Dynamic Harvest Champion V3',
         notes: aiEval.reasoning,
+        entryRationale: signal.entryRationale || aiEval.reasoning,
+        entryIndicators: {
+          rsi14: signal.indicators?.rsi14,
+          adx14: signal.indicators?.adx14,
+          upperWickPct: signal.indicators?.upperWickPct,
+          lowerWickPct: signal.indicators?.lowerWickPct,
+          emaTrend: signal.trend,
+          fastSma: signal.indicators?.smaFast,
+          slowSma: signal.indicators?.smaSlow,
+          vpinToxicity: (aiEval as any)?.metricsEvaluated?.vpinToxicity,
+          cvdTrend: (aiEval as any)?.metricsEvaluated?.cvdTrend,
+        },
+        trapValidation: (signal as any).trapValidation || {
+          verdict: aiEval.confirmed ? 'REAL_MOVE' : 'TRAP_EVENT',
+          trapCategory: aiEval.trapCategory || 'NONE',
+          vetoTrade: !aiEval.confirmed,
+          confidence: aiEval.confidenceScore,
+          convictionBonus: aiEval.convictionBonus || 0,
+          reasoning: aiEval.reasoning,
+          modelUsed: `${aiEval.provider?.toUpperCase() || 'AI_BRAIN'} (${(aiEval as any).model || aiEval.role || 'Shield'})`,
+          timestamp: Date.now(),
+        },
+        entrySnapshot: {
+          score: aiEval.confidenceScore || signal.confidence,
+          rsi14: signal.indicators?.rsi14,
+          adx14: signal.indicators?.adx14,
+          rvol: signal.indicators?.rvol,
+          upperWickPct: signal.indicators?.upperWickPct,
+          lowerWickPct: signal.indicators?.lowerWickPct,
+          btc1hTrend: signal.indicators?.trend1h,
+          fundingRate: (signal as any).marketTelemetry?.fundingRate,
+          oiChange24h: (signal as any).marketTelemetry?.coinglassOIChange,
+          longShortRatio: (signal as any).marketTelemetry?.coinglassLSRatio,
+          vpinToxicity: (signal as any).marketTelemetry?.multiVenue?.vpinToxicity ?? (aiEval as any)?.metricsEvaluated?.vpinToxicity,
+          shannonEntropy: (signal as any).marketTelemetry?.microstructure?.shannonEntropy ?? (signal as any)?.marketTelemetry?.multiVenue?.shannonEntropy,
+          cvdTrend: (signal as any).marketTelemetry?.cvdTrend ?? (aiEval as any)?.metricsEvaluated?.cvdTrend,
+          geminiRegime: risk.directivesUsed?.regime,
+          tacticalEntry: {
+            triggeredReasons: Array.isArray(signal.reasons) ? signal.reasons.slice(0, 12) : [],
+            smaAlignment: signal.indicators?.smaAlignment,
+            smaCrossover: signal.indicators?.smaCrossover || signal.indicators?.emaCrossover,
+            fastPeriod: signal.indicators?.fastSmaPeriod,
+            slowPeriod: signal.indicators?.slowSmaPeriod,
+            smaFast: signal.indicators?.smaFast,
+            smaSlow: signal.indicators?.smaSlow,
+            smaSpreadPct: (signal as any).marketTelemetry?.robustIsland?.smaSpreadPct,
+            wfe: (signal as any).marketTelemetry?.robustIsland?.wfe,
+            robustScore: (signal as any).marketTelemetry?.robustIsland?.robustScore,
+            smcSignal: signal.indicators?.smcSignal,
+            smcSummary: (signal as any).marketTelemetry?.candlestick?.smc?.summary,
+            lastPattern: signal.indicators?.lastPattern,
+            trend1h: signal.indicators?.trend1h,
+            orderType: signal.orderType || (liveResult?.isMaker ? 'POST_ONLY_LIMIT' : 'MARKET'),
+            orderRouting: liveResult?.isMaker ? 'MAKER_POST_ONLY' : (isPaper ? 'PAPER' : 'TAKER_IOC'),
+            riskRewardRatio: signal.riskRewardRatio,
+          },
+          trapValidation: (signal as any).trapValidation || undefined,
+        },
         hardStopLoss: hardSlPrice,
         softRatchetPrice: safeSoftSl,
         estimatedProfitPct: signal.takeProfit && signal.entryPrice ? Number((Math.abs((signal.takeProfit - signal.entryPrice) / signal.entryPrice) * 100 * risk.leverage).toFixed(1)) : 15.0,
@@ -1847,6 +1954,8 @@ export class TradeExecutor {
     txHash: string;
     filled: boolean;
     isMaker?: boolean;
+  entrySnapshot?: any;
+  trapValidation?: any;
     actualEntryPrice?: number;
     actualSize?: number;
     cancelledReason?: string;
@@ -2643,20 +2752,22 @@ export class TradeExecutor {
    * Tier 1: 30% Dynamic Gap Harvest (Banks cash + covers fees, snaps SL to BE + 0.30%)
    * Delegated to authoritative HarvestOnChainExecutor
    */
-  public async execute30PercentHarvest(symbol: string, closeRatio: number = 0.30): Promise<boolean> {
-    const symKey = symbol.replace('-', '/').toUpperCase();
-    const trade = this.tradesCache.find(t => t.symbol.replace('-', '/').toUpperCase() === symKey && t.status === 'open');
-    if (trade) {
-      trade.harvest30Done = true;
-      this.saveTrades();
-    }
+  public async execute30PercentHarvest(symbol: string, closeRatio: number = 0.30, beBufferPct: number = 0.003): Promise<boolean> {
     const res = await harvestOnChainExecutor.executeHarvest({
       symbol,
       closeRatio,
       triggerReason: 'DYNAMIC_HARVEST_TIER_1',
       adjustStopLossToBe: true,
-      beBufferPct: 0.003,
+      beBufferPct,
     });
+    if (res.success) {
+      const symKey = symbol.replace('-', '/').toUpperCase();
+      const trade = this.tradesCache.find(t => t.symbol.replace('-', '/').toUpperCase() === symKey && t.status === 'open');
+      if (trade && !trade.harvest30Done) {
+        trade.harvest30Done = true;
+        this.saveTrades();
+      }
+    }
     return res.success;
   }
 
