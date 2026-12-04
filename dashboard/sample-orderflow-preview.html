@@ -1,0 +1,364 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Client V3 — Institutional Orderflow &amp; CLOB Preview</title>
+  <style>
+    :root {
+      --bg: #060b14;
+      --panel: #0b1324;
+      --border: #1e293b;
+      --text: #e2e8f0;
+      --muted: #8492a6;
+      --cyan: #38bdf8;
+      --emerald: #10b981;
+      --crimson: #f43f5e;
+      --amber: #f59e0b;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: var(--bg);
+      color: var(--text);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      padding: 18px;
+    }
+    .header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 14px;
+      padding: 12px 16px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+    }
+    .title { font-size: 13px; font-weight: 700; letter-spacing: 0.04em; color: var(--cyan); }
+    .subtitle { font-size: 11px; color: var(--muted); margin-top: 3px; }
+    .tabs { display: flex; gap: 8px; flex-wrap: wrap; }
+    .tab {
+      background: #0f172a;
+      color: var(--muted);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 7px 12px;
+      font-family: inherit;
+      font-size: 11px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .tab.active {
+      background: rgba(56, 189, 248, 0.14);
+      color: var(--cyan);
+      border-color: var(--cyan);
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px;
+    }
+    .legend {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 14px;
+      font-size: 11px;
+      color: var(--muted);
+      margin-bottom: 10px;
+    }
+    .dot {
+      display: inline-block;
+      width: 9px;
+      height: 9px;
+      border-radius: 2px;
+      margin-right: 5px;
+      vertical-align: middle;
+    }
+    canvas {
+      width: 100%;
+      height: 540px;
+      display: block;
+      background: #050911;
+      border: 1px solid #131c2e;
+      border-radius: 6px;
+    }
+    .notes {
+      margin-top: 12px;
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 10px;
+    }
+    .note-box {
+      background: rgba(15, 23, 42, 0.7);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 10px 12px;
+      font-size: 11px;
+      line-height: 1.5;
+      color: #cbd5e1;
+    }
+    .note-box strong { color: var(--cyan); }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <div>
+      <div class="title">INSTITUTIONAL CLOB &amp; ORDERFLOW SAMPLE — BTC/USD 15M</div>
+      <div class="subtitle">Compare how each candle column carries its own Ask/Bid depth &amp; delta vs. flat global rays</div>
+    </div>
+    <div class="tabs">
+      <button class="tab active" data-mode="heatmap">1. Per-Candle Liquidity Heatmap + Live DOM</button>
+      <button class="tab" data-mode="delta">2. Per-Candle Bid/Ask Delta Strip + Live DOM</button>
+      <button class="tab" data-mode="both">3. Combined (Heatmap + Delta + Live DOM)</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="legend">
+      <span><i class="dot" style="background:#f43f5e"></i>Ask Wall Intensity (Per Candle)</span>
+      <span><i class="dot" style="background:#10b981"></i>Bid Cushion Intensity (Per Candle)</span>
+      <span><i class="dot" style="background:#f59e0b"></i>Absorption / Pulled Wall</span>
+      <span><i class="dot" style="background:#38bdf8"></i>Live Mark Price + Forward-Only Rays</span>
+    </div>
+    <canvas id="sample-canvas"></canvas>
+  </div>
+
+  <div class="notes">
+    <div class="note-box">
+      <strong>Why no full-width flat lines?</strong><br>
+      Historical candles show the actual Ask/Bid resting depth &amp; delta that existed <em>during that 15m bar</em>. Live Ask/Bid rays only extend forward from the live candle into the right-side DOM ladder.
+    </div>
+    <div class="note-box">
+      <strong>Reading Institutional Signals</strong><br>
+      Look for bright Ask/Bid blocks that hold price (absorption), fade suddenly before price arrives (spoof/pull), or show heavy negative/positive delta divergence at support.
+    </div>
+  </div>
+
+  <script>
+    const canvas = document.getElementById('sample-canvas');
+    const ctx = canvas.getContext('2d');
+    let mode = 'heatmap';
+
+    document.querySelectorAll('.tab').forEach(btn => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('.tab').forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
+        mode = btn.dataset.mode;
+        draw();
+      });
+    });
+
+    // Synthetic 32-bar 15m dataset modeled after a selloff into a Bid Cushion (~$51,411 - $51,790)
+    const bars = [];
+    let p = 56200;
+    for (let i = 0; i < 32; i++) {
+      const drift = i < 16 ? -260 : (i < 24 ? -85 : 35);
+      const wave = Math.sin(i * 0.7) * 140;
+      const o = p;
+      const c = Math.max(51100, o + drift + wave);
+      const h = Math.max(o, c) + 90 + Math.abs(Math.cos(i * 1.3)) * 160;
+      const l = Math.min(o, c) - 80 - Math.abs(Math.sin(i * 1.1)) * 180;
+      p = c;
+
+      // Per-candle historical orderbook depth pockets (different in every column!)
+      const askCenter = Math.max(o, c) + 220 + Math.sin(i * 0.5) * 110;
+      const bidCenter = Math.min(o, c) - 210 - Math.cos(i * 0.6) * 95;
+      const askStrength = i > 18 ? 0.45 + (i % 4) * 0.14 : 0.25 + (i % 3) * 0.12;
+      const bidStrength = i >= 24 ? 0.65 + ((i - 24) * 0.05) : 0.22 + (i % 3) * 0.10;
+      const delta = (c - o) * 0.8 + (i >= 26 ? 260 : -140); // aggressive buy vs sell delta
+
+      bars.push({
+        o, h, l, c,
+        askBands: [
+          { price: askCenter, size: askStrength },
+          { price: askCenter + 240, size: askStrength * 0.65 }
+        ],
+        bidBands: [
+          { price: bidCenter, size: bidStrength },
+          { price: bidCenter - 230, size: bidStrength * 0.7 }
+        ],
+        delta,
+        absorbed: i === 27 || i === 29
+      });
+    }
+
+    const livePrice = bars[bars.length - 1].c;
+    const liveDom = [
+      { label: 'ASK RESIST $989K', price: livePrice + 920, side: 'ask', pct: 0.92 },
+      { label: 'ASK RESIST $426K', price: livePrice + 610, side: 'ask', pct: 0.48 },
+      { label: 'ASK POOL $249K',   price: livePrice + 340, side: 'ask', pct: 0.30 },
+      { label: 'VPOC WALL $312K',  price: livePrice + 145, side: 'ask', pct: 0.60, vpoc: true },
+      { label: 'BID $265K',        price: livePrice - 135, side: 'bid', pct: 0.35 },
+      { label: 'BID CUSHION $2.6M',price: livePrice - 310, side: 'bid', pct: 0.98, cushion: true },
+      { label: 'BID FLOOR $840K',  price: livePrice - 540, side: 'bid', pct: 0.62 }
+    ];
+
+    function draw() {
+      const rect = canvas.getBoundingClientRect();
+      const dpr = window.devicePixelRatio || 1;
+      canvas.width = Math.floor(rect.width * dpr);
+      canvas.height = Math.floor(rect.height * dpr);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+      const W = rect.width;
+      const H = rect.height;
+      const showDelta = (mode === 'delta' || mode === 'both');
+      const showHeatmap = (mode === 'heatmap' || mode === 'both');
+
+      const padL = 16;
+      const padR = 235; // space for Price Axis + DOM Ladder
+      const padT = 22;
+      const deltaH = showDelta ? 82 : 0;
+      const padB = 26 + deltaH;
+      const plotW = W - padL - padR;
+      const plotH = H - padT - padB;
+
+      ctx.clearRect(0, 0, W, H);
+
+      const minP = Math.min(...bars.map(b => b.l), ...liveDom.map(d => d.price)) - 220;
+      const maxP = Math.max(...bars.map(b => b.h), ...liveDom.map(d => d.price)) + 220;
+      const yMap = (val) => padT + (1 - (val - minP) / (maxP - minP)) * plotH;
+      const colW = plotW / bars.length;
+      const xMap = (i) => padL + (i + 0.5) * colW;
+
+      // Grid & Price Axis
+      ctx.strokeStyle = '#141e30';
+      ctx.lineWidth = 1;
+      ctx.font = '10px ui-monospace, monospace';
+      for (let g = 0; g <= 6; g++) {
+        const pv = minP + (g / 6) * (maxP - minP);
+        const yy = yMap(pv);
+        ctx.beginPath();
+        ctx.moveTo(padL, yy);
+        ctx.lineTo(padL + plotW, yy);
+        ctx.stroke();
+        ctx.fillStyle = '#64748b';
+        ctx.textAlign = 'left';
+        ctx.fillText('$' + pv.toFixed(0), padL + plotW + 8, yy + 3);
+      }
+
+      // 1. Per-Candle Liquidity Heatmap (each column is independent!)
+      if (showHeatmap) {
+        const bandH = Math.max(8, plotH * 0.025);
+        bars.forEach((b, i) => {
+          const cx = padL + i * colW;
+          b.askBands.forEach(band => {
+            const yy = yMap(band.price) - bandH / 2;
+            ctx.fillStyle = `rgba(244, 63, 94, ${Math.min(0.42, band.size * 0.45)})`;
+            ctx.fillRect(cx + 1, yy, Math.max(2, colW - 2), bandH);
+          });
+          b.bidBands.forEach(band => {
+            const yy = yMap(band.price) - bandH / 2;
+            ctx.fillStyle = b.absorbed
+              ? `rgba(245, 158, 11, ${Math.min(0.55, band.size * 0.55)})`
+              : `rgba(16, 185, 129, ${Math.min(0.45, band.size * 0.48)})`;
+            ctx.fillRect(cx + 1, yy, Math.max(2, colW - 2), bandH);
+          });
+        });
+      }
+
+      // 2. Candles
+      const bodyW = Math.max(4, colW * 0.56);
+      bars.forEach((b, i) => {
+        const x = xMap(i);
+        const isUp = b.c >= b.o;
+        const color = isUp ? '#10b981' : '#f43f5e';
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.moveTo(x, yMap(b.h));
+        ctx.lineTo(x, yMap(b.l));
+        ctx.stroke();
+
+        const top = yMap(Math.max(b.o, b.c));
+        const bot = yMap(Math.min(b.o, b.c));
+        ctx.fillStyle = color;
+        ctx.fillRect(x - bodyW / 2, top, bodyW, Math.max(2, bot - top));
+      });
+
+      // 3. Forward-Only Live Ask/Bid Rays (from last candle to DOM Ladder)
+      const lastX = xMap(bars.length - 1);
+      const domX = padL + plotW + 66;
+      const domW = W - domX - 10;
+
+      // Live mark price line
+      const yLive = yMap(livePrice);
+      ctx.save();
+      ctx.setLineDash([4, 4]);
+      ctx.strokeStyle = '#38bdf8';
+      ctx.beginPath();
+      ctx.moveTo(padL, yLive);
+      ctx.lineTo(padL + plotW, yLive);
+      ctx.stroke();
+      ctx.restore();
+
+      ctx.fillStyle = '#0284c7';
+      ctx.fillRect(padL + plotW + 4, yLive - 9, 56, 18);
+      ctx.fillStyle = '#ffffff';
+      ctx.font = 'bold 10px ui-monospace, monospace';
+      ctx.fillText('$' + livePrice.toFixed(0), padL + plotW + 8, yLive + 3.5);
+
+      liveDom.forEach(item => {
+        const yy = yMap(item.price);
+        const col = item.side === 'ask' ? '#f43f5e' : '#10b981';
+
+        // Ray ONLY from live candle to right edge (does not pollute history!)
+        ctx.save();
+        ctx.strokeStyle = col;
+        ctx.globalAlpha = (item.vpoc || item.cushion) ? 0.9 : 0.45;
+        ctx.lineWidth = (item.vpoc || item.cushion) ? 2 : 1;
+        ctx.setLineDash((item.vpoc || item.cushion) ? [] : [3, 3]);
+        ctx.beginPath();
+        ctx.moveTo(lastX, yy);
+        ctx.lineTo(domX - 4, yy);
+        ctx.stroke();
+        ctx.restore();
+
+        // DOM Histogram Bar + Pill
+        ctx.fillStyle = item.side === 'ask' ? 'rgba(244,63,94,0.22)' : 'rgba(16,185,129,0.22)';
+        ctx.fillRect(domX, yy - 8, domW * item.pct, 16);
+        ctx.strokeStyle = col;
+        ctx.lineWidth = 1;
+        ctx.strokeRect(domX, yy - 8, domW, 16);
+
+        ctx.fillStyle = '#e2e8f0';
+        ctx.font = 'bold 9px ui-monospace, monospace';
+        ctx.textAlign = 'left';
+        ctx.fillText(item.label, domX + 6, yy + 3);
+      });
+
+      // 4. Optional Bottom Per-Candle Delta Strip
+      if (showDelta) {
+        const stripTop = padT + plotH + 10;
+        const midY = stripTop + (deltaH - 12) / 2;
+        ctx.strokeStyle = '#1e293b';
+        ctx.beginPath();
+        ctx.moveTo(padL, midY);
+        ctx.lineTo(padL + plotW, midY);
+        ctx.stroke();
+
+        ctx.fillStyle = '#64748b';
+        ctx.font = '9px ui-monospace, monospace';
+        ctx.fillText('BID / ASK DELTA PER CANDLE', padL + 4, stripTop + 8);
+
+        const maxD = Math.max(...bars.map(b => Math.abs(b.delta)), 1);
+        bars.forEach((b, i) => {
+          const x = xMap(i) - bodyW / 2;
+          const barH = (Math.abs(b.delta) / maxD) * ((deltaH - 18) / 2);
+          ctx.fillStyle = b.absorbed ? '#f59e0b' : (b.delta >= 0 ? '#10b981' : '#f43f5e');
+          if (b.delta >= 0) {
+            ctx.fillRect(x, midY - barH, bodyW, barH);
+          } else {
+            ctx.fillRect(x, midY, bodyW, barH);
+          }
+        });
+      }
+    }
+
+    window.addEventListener('resize', draw);
+    draw();
+  </script>
+</body>
+</html>

@@ -56,6 +56,23 @@ export function cleanImmunityReason(raw: string): string {
 
 export class RiskGuard {
   private trapCoolOffs = new Map<string, { expiresAt: number; reason: string; trapCategory: string }>();
+  private aiAdxGates = new Map<string, { adxGate: number; updatedAt: number }>();
+
+  public setAiRecommendedAdxGate(symbol: string, adxGate: number): number {
+    const norm = symbol.toUpperCase().replace('-', '/');
+    const clamped = Math.max(24.0, Math.min(26.5, Number(adxGate)));
+    this.aiAdxGates.set(norm, { adxGate: clamped, updatedAt: Date.now() });
+    return clamped;
+  }
+
+  public getEffectiveAdxGate(symbol: string, simAdxGate = 0): number {
+    const norm = symbol.toUpperCase().replace('-', '/');
+    const rec = this.aiAdxGates.get(norm);
+    if (rec && Date.now() - rec.updatedAt < 2 * 60 * 60 * 1000) {
+      return rec.adxGate;
+    }
+    return simAdxGate > 0 ? Math.min(simAdxGate, 25.0) : 0;
+  }
 
   /**
    * Trigger an automatic 15-minute cool-off when Layer 4 AI Shield vetoes a predatory trap
@@ -68,6 +85,13 @@ export class RiskGuard {
     durationMinutes = 15,
     forcedExpiresAt?: number,
   ): void {
+    const normSide = String(action || '').toUpperCase();
+    if (normSide !== 'LONG' && normSide !== 'SHORT' && normSide !== 'BOTH') {
+      return;
+    }
+    if (String(reason || '').includes('(0% confidence)')) {
+      return;
+    }
     const norm = symbol.toUpperCase().replace('-', '/');
     const cleanReason = cleanImmunityReason(reason);
     const now = Date.now();
@@ -199,8 +223,9 @@ export class RiskGuard {
             };
           }
 
-          // Dynamic ADX Chop Gate from Sim Lab alpha-bundle
-          const adxGate = Number((pairRolling as any).adxGate ?? (pairDir as any)?.adxGate ?? 0);
+          // Dynamic ADX Chop Gate: AI Brain adaptive calibration within [24.0, 26.5], defaulting to 25.0 Sweet-Spot cap
+          const rawAdxGate = Number((pairRolling as any).adxGate ?? (pairDir as any)?.adxGate ?? 0);
+          const adxGate = this.getEffectiveAdxGate(signal.symbol, rawAdxGate);
           const adxObs = Number(signal.indicators?.adx14 ?? (pairRolling as any).adxObserved ?? (pairDir as any)?.adxObserved ?? 0);
           if (adxGate > 0 && adxObs > 0 && adxObs < adxGate) {
             return {

@@ -24,6 +24,7 @@ export interface AIBrainEvaluation {
   riskFlags: string[];
   trapCategory?: string;
   convictionBonus?: number;
+  recommendedAdxGate?: number;
 }
 
 export interface CopilotChatContext {
@@ -440,6 +441,7 @@ export class LocalAIBrain {
       ? config.ACTIVE_AI_PROVIDER
       : this.activeProvider;
     let baseEval: AIBrainEvaluation;
+    this._lastAiRecommendedAdxGate = undefined;
     try {
       baseEval = await this.dispatchProviderCall(primaryProv, signal, role, directives);
     } catch (err: any) {
@@ -482,6 +484,14 @@ export class LocalAIBrain {
         baseEval.confidenceScore = Math.min(100, baseEval.confidenceScore + bonus);
         baseEval.reasoning = `🚀 [TACTICAL CONVICTION BOOSTER +${bonus}%] ${baseEval.reasoning} | Sim Lab orderflow confirmed institutional momentum.`;
       }
+    }
+
+    if (typeof this._lastAiRecommendedAdxGate === 'number' && Number.isFinite(this._lastAiRecommendedAdxGate)) {
+      try {
+        const { riskGuard } = require('../risk/guard');
+        const applied = riskGuard.setAiRecommendedAdxGate(signal.symbol, this._lastAiRecommendedAdxGate);
+        baseEval.recommendedAdxGate = applied;
+      } catch {}
     }
 
     return baseEval;
@@ -1647,7 +1657,13 @@ When the user asks questions about the market, specific tokens (like SUI or BTC)
     const simDir = getSimPairDirective(signal.symbol);
     const of = simDir?.orderflow;
     const bundle = getLastSyncedBundle();
-    const adxGateVal = (simDir as any)?.adxGate != null ? Number((simDir as any).adxGate).toFixed(1) : '22.0';
+    const adxGateVal = (simDir as any)?.adxGate != null ? Number((simDir as any).adxGate).toFixed(1) : '25.0';
+    let effectiveAdxVal = adxGateVal;
+    try {
+      const { riskGuard } = require('../risk/guard');
+      const eff = riskGuard.getEffectiveAdxGate(signal.symbol, Number(adxGateVal));
+      if (eff > 0) effectiveAdxVal = eff.toFixed(1);
+    } catch {}
     const erVal = (simDir as any)?.efficiencyRatio != null ? Number((simDir as any).efficiencyRatio).toFixed(2) : 'N/A';
 
     const orderflowText = of ? `
@@ -1662,7 +1678,7 @@ SIM LAB SYNCHRONIZED ORDERFLOW:
     const macroText = bundle?.macro ? `
 SIM LAB MACRO WORLD-STATE:
 - Macro Regime: ${directives?.regime || bundle.macro.regime || 'Normal'}
-- Trend ADX(14): ${adxVal} (Dynamic Gate: ${adxGateVal}, Efficiency Ratio: ${erVal})
+- Trend ADX(14): ${adxVal} (Effective Dynamic Gate: ${effectiveAdxVal}, SimLab Raw: ${adxGateVal}, Efficiency Ratio: ${erVal})
 - Market Bias: ${bundle.macro.marketBias || 'NEUTRAL'}
 - High-Impact USD News: ${bundle.macro.nearestNewsTitle ? `"${bundle.macro.nearestNewsTitle}" in ${bundle.macro.nearestNewsMinutes}m` : 'CLEAR (No events in next 30m)'}
 ` : '';
@@ -1691,25 +1707,39 @@ CROSS-ANALYSIS RULES (DERIVATIVES & MICROSTRUCTURE):
 3. Crowd Bias: Extreme retail bias (L/S > 2.0 with positive funding) = contrarian trap vulnerability.
 4. Rejection Wicks: Upper wick > 45% on LONG or Lower wick > 45% on SHORT = false breakout trap.
 
+PROVEN 1-MONTH REPLAY BENCHMARK (18,056 15m Candles):
+- ADX >= 22.0 + Freshness <= 48: -$114.42 (44.9% WR, chop losses)
+- ADX 25.0-26.0 + Freshness <= 24: +$146.58 to +$150.58 (52.1-52.2% WR, 1.24-1.25x PF, MaxDD $69-$70) [VERIFIED SWEET SPOT]
+- ADX >= 28.0: +$84.19 (over-filtered starvation)
+Use this benchmark to calibrate "recommendedAdxGate" (24.0-26.5): lower (24.0-25.0) in strong directional trends, higher (25.5-26.5) in choppy/outflow regimes.
+
 Respond in EXACT JSON format with no markdown blocks:
 {
   "confirmed": true or false,
   "confidenceScore": number between 0 and 100,
   "sentiment": "BULLISH" or "BEARISH" or "NEUTRAL",
+  "recommendedAdxGate": number between 24.0 and 26.5,
   "reasoning": "1-2 sentence quantitative summary",
   "riskFlags": ["flag1", "flag2"]
 }
 `;
   }
 
+  private _lastAiRecommendedAdxGate?: number;
+
   private cleanAndParseJson(text: string): any {
+    let parsed: any;
     try {
-      return JSON.parse(text);
+      parsed = JSON.parse(text);
     } catch {
       const match = text.match(/\{[\s\S]*\}/);
-      if (match) return JSON.parse(match[0]);
-      throw new Error(`Failed to parse AI response JSON: ${text.slice(0, 100)}`);
+      if (match) parsed = JSON.parse(match[0]);
+      else throw new Error(`Failed to parse AI response JSON: ${text.slice(0, 100)}`);
     }
+    if (parsed && typeof parsed.recommendedAdxGate === 'number' && Number.isFinite(parsed.recommendedAdxGate)) {
+      this._lastAiRecommendedAdxGate = parsed.recommendedAdxGate;
+    }
+    return parsed;
   }
 }
 

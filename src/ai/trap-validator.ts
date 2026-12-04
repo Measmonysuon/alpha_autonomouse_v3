@@ -94,10 +94,28 @@ export function evaluateAITrapShield(
   directives: StrategyDirectives,
 ): AITrapValidationResult {
   const ind = signal.indicators;
-  const candidateAction: 'LONG' | 'SHORT' =
-    (signal.action === 'LONG' || signal.action === 'SHORT')
-      ? signal.action
-      : (signal.trend === 'BULLISH' || (ind.ema9 > ind.ema21) ? 'LONG' : 'SHORT');
+  if ((signal.action !== 'LONG' && signal.action !== 'SHORT') || Number(signal.confidence || 0) <= 0) {
+    return {
+      timestamp: Date.now(),
+      symbol,
+      candidateAction: 'LONG',
+      signalConfidence: Number(signal.confidence || 0),
+      verdict: 'REAL_MOVE',
+      trapCategory: 'NONE',
+      vetoTrade: false,
+      confidence: 0,
+      convictionBonus: 0,
+      metricsEvaluated: {
+        priceChange24h: Number(change24h.toFixed(2)),
+        spreadPct: 0.05,
+        bidAskImbalancePct: 0,
+      },
+      reasoning: 'Skipped L4 AI Shield: signal action is HOLD/NONE or 0% confidence.',
+      modelUsed: 'Skipped (No Active Setup)',
+      activated: false,
+    };
+  }
+  const candidateAction: 'LONG' | 'SHORT' = signal.action;
 
   const simDir = getSimPairDirective(symbol);
   const pairOverrides = getPairOverrides(symbol);

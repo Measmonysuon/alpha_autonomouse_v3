@@ -400,7 +400,7 @@ Every potential trade must survive all 5 sequential phases before execution:
 2. **Phase 2: 6-Layer Modular Confluence Matrix Evaluation**
    * Evaluates market structure across 6 quantitative lenses (detailed below).
 3. **Phase 3: Dual-Model Adversarial Arbiter**
-   * Pits Bull Researcher (Gemini Cloud) against Bear Inquisitor (`decibel-cio:v4` Local Inference). Trade is approved only if **$\text{Net EV} \ge 1.40\times$** and zero ByKaranteli/microstructure vetoes trigger.
+   * Pits Bull Researcher (Gemini Cloud) against Bear Inquisitor ([`decibel-cio:v4`](https://huggingface.co/measmonysuon/decibel-cio-v4) Local Inference — [Live ZeroGPU Sandbox](https://huggingface.co/spaces/measmonysuon/decibel-cio-v4-demo)). Trade is approved only if **$\text{Net EV} \ge 1.40\times$** and zero ByKaranteli/microstructure vetoes trigger.
 4. **Phase 4: Risk Officer Pre-Execution Veto Node**
    * Enforces hard mathematical invariants: $\$0.85\text{ USD}$ max loss cap, VPIN toxicity checks ($> 0.350$), waterfall dump vetoes, and pair quarantines.
 5. **Phase 5: Alpha Bundle Dispatch & Execution**

@@ -204,10 +204,18 @@
       if (isDragging) {
         const dy = e.clientY - startDragY;
         startDragY = e.clientY;
-        const currentSpan = (window._cockpitLastSpan || (window._lastBasePx ? window._lastBasePx * 0.005 : 1));
-        window._cockpitUserPanY = (window._cockpitUserPanY || 0) + (dy / rect.height) * currentSpan;
-        if (window._cockpitTickScales && window.cockpitActiveSymbol) {
-          delete window._cockpitTickScales[window.cockpitActiveSymbol];
+        if (window.cockpitChartMode === 'TICK_LINE') {
+          const currentSpan = (window._cockpitLastSpan || (window._lastBasePx ? window._lastBasePx * 0.005 : 1));
+          window._cockpitUserPanY = (window._cockpitUserPanY || 0) + (dy / rect.height) * currentSpan;
+          if (window._cockpitTickScales && window.cockpitActiveSymbol) {
+            delete window._cockpitTickScales[window.cockpitActiveSymbol];
+          }
+        } else {
+          const currentSpan = (window._cockpitCandleLastSpan || (window._lastBasePx ? window._lastBasePx * 0.025 : 1));
+          window._cockpitCandlePanY = (window._cockpitCandlePanY || 0) + (dy / rect.height) * currentSpan;
+          if (window._cockpitCandleScales && window.cockpitActiveSymbol) {
+            delete window._cockpitCandleScales[window.cockpitActiveSymbol];
+          }
         }
       }
 
@@ -220,18 +228,36 @@
 
     canvas.addEventListener('wheel', (e) => {
       e.preventDefault();
-      const zoomFactor = e.deltaY < 0 ? 1.25 : 0.80;
-      window._cockpitUserZoom = Math.max(0.3, Math.min(25.0, (window._cockpitUserZoom || 1.0) * zoomFactor));
-      if (window._cockpitTickScales && window.cockpitActiveSymbol) {
-        delete window._cockpitTickScales[window.cockpitActiveSymbol];
+      if (Math.abs(e.deltaY) < 0.5) return;
+      // Smooth, damped wheel zoom so Mac trackpads and high-res mice don't jump too fast
+      const delta = Math.max(-50, Math.min(50, e.deltaY));
+      const zoomFactor = Math.exp(-delta * 0.0018);
+      if (window.cockpitChartMode === 'TICK_LINE') {
+        window._cockpitUserZoom = Math.max(0.3, Math.min(25.0, (window._cockpitUserZoom || 1.0) * zoomFactor));
+        if (window._cockpitTickScales && window.cockpitActiveSymbol) {
+          delete window._cockpitTickScales[window.cockpitActiveSymbol];
+        }
+      } else {
+        window._cockpitCandleZoom = Math.max(0.5, Math.min(12.0, (window._cockpitCandleZoom || 1.0) * zoomFactor));
+        if (window._cockpitCandleScales && window.cockpitActiveSymbol) {
+          delete window._cockpitCandleScales[window.cockpitActiveSymbol];
+        }
       }
     }, { passive: false });
 
     canvas.addEventListener('dblclick', () => {
-      window._cockpitUserZoom = 1.0;
-      window._cockpitUserPanY = 0;
-      if (window._cockpitTickScales && window.cockpitActiveSymbol) {
-        delete window._cockpitTickScales[window.cockpitActiveSymbol];
+      if (window.cockpitChartMode === 'TICK_LINE') {
+        window._cockpitUserZoom = 1.0;
+        window._cockpitUserPanY = 0;
+        if (window._cockpitTickScales && window.cockpitActiveSymbol) {
+          delete window._cockpitTickScales[window.cockpitActiveSymbol];
+        }
+      } else {
+        window._cockpitCandleZoom = 1.0;
+        window._cockpitCandlePanY = 0;
+        if (window._cockpitCandleScales && window.cockpitActiveSymbol) {
+          delete window._cockpitCandleScales[window.cockpitActiveSymbol];
+        }
       }
     });
 
@@ -255,30 +281,40 @@
       }
 
       // Top-right Zoom HUD Buttons: [-], [+], [↺]
-      if (window.cockpitChartMode === 'TICK_LINE') {
-        const padR = 80;
-        const badgeW = 124;
-        const badgeH = 22;
-        const badgeX = canvas.width - padR - badgeW - 10;
-        const badgeY = 28;
+      const padR = 210;
+      const badgeW = 124;
+      const badgeH = 22;
+      const badgeX = canvas.width - padR - badgeW - 10;
+      const badgeY = 28;
 
-        if (x >= badgeX && x <= badgeX + badgeW && y >= badgeY && y <= badgeY + badgeH) {
+      if (x >= badgeX && x <= badgeX + badgeW && y >= badgeY && y <= badgeY + badgeH) {
+        const isTick = (window.cockpitChartMode === 'TICK_LINE');
+        if (isTick) {
           if (x >= badgeX + 54 && x < badgeX + 74) {
-            // Zoom Out [-]
             window._cockpitUserZoom = Math.max(0.3, (window._cockpitUserZoom || 1.0) * 0.75);
           } else if (x >= badgeX + 74 && x < badgeX + 96) {
-            // Zoom In [+]
             window._cockpitUserZoom = Math.min(25.0, (window._cockpitUserZoom || 1.0) * 1.35);
           } else if (x >= badgeX + 96 && x <= badgeX + badgeW) {
-            // Reset [↺]
             window._cockpitUserZoom = 1.0;
             window._cockpitUserPanY = 0;
           }
           if (window._cockpitTickScales && window.cockpitActiveSymbol) {
             delete window._cockpitTickScales[window.cockpitActiveSymbol];
           }
-          return;
+        } else {
+          if (x >= badgeX + 54 && x < badgeX + 74) {
+            window._cockpitCandleZoom = Math.max(0.5, (window._cockpitCandleZoom || 1.0) * 0.75);
+          } else if (x >= badgeX + 74 && x < badgeX + 96) {
+            window._cockpitCandleZoom = Math.min(12.0, (window._cockpitCandleZoom || 1.0) * 1.35);
+          } else if (x >= badgeX + 96 && x <= badgeX + badgeW) {
+            window._cockpitCandleZoom = 1.0;
+            window._cockpitCandlePanY = 0;
+          }
+          if (window._cockpitCandleScales && window.cockpitActiveSymbol) {
+            delete window._cockpitCandleScales[window.cockpitActiveSymbol];
+          }
         }
+        return;
       }
     });
   }
@@ -1178,7 +1214,8 @@
     }
 
     // 9b. Check Deterministic Risk Guard Pre-Checks (WFE quarantine, Freshness, Fast SMA Retest)
-    const maxBarsLimit = Number(state?.activeStrategy?.layer1?.maxBarsSinceCrossover ?? 24);
+    const rawMaxBars = simDir.maxBarsSinceCross ?? state?.activeStrategy?.layer1?.maxBarsSinceCrossover ?? 24;
+    const maxBarsLimit = Number(rawMaxBars);
     if (typeof simDir.wfe === 'number' && simDir.wfe < 0.50) {
       return {
         status: 'RISK_BLOCKED',
@@ -1196,7 +1233,7 @@
         }
       };
     }
-    if (typeof simDir.barsSinceCross === 'number' && simDir.barsSinceCross > maxBarsLimit) {
+    if (maxBarsLimit > 0 && typeof simDir.barsSinceCross === 'number' && simDir.barsSinceCross > maxBarsLimit) {
       return {
         status: 'RISK_BLOCKED',
         badgeText: 'STALE TREND',
@@ -3449,20 +3486,38 @@
       const targetCandleMin = Math.max(0, rawMin - candlePadding);
       const targetCandleMax = rawMax + candlePadding;
 
+      const candleZoom = Math.max(0.5, Math.min(12.0, window._cockpitCandleZoom || 1.0));
+      const candlePanY = Number(window._cockpitCandlePanY || 0);
+
       window._cockpitCandleScales = window._cockpitCandleScales || {};
       let cScale = window._cockpitCandleScales[mkt.symbol];
 
-      // Lock scale: initialize or smoothly accommodate targetCandleMin/targetCandleMax
-      if (!cScale || Math.abs((cScale.min + cScale.max) / 2 - basePx) / basePx > 0.20 ||
-        (activePos && (targetCandleMin < cScale.min || targetCandleMax > cScale.max))) {
-        cScale = { min: targetCandleMin, max: targetCandleMax };
+      if (candleZoom !== 1.0 || candlePanY !== 0) {
+        const baseSpan = Math.max(targetCandleMax - targetCandleMin, basePx * 0.005);
+        const effectiveSpan = baseSpan / candleZoom;
+        const defaultMid = (targetCandleMin + targetCandleMax) * 0.5;
+        // When zoomed in, center around liveActivePx so Ask/Bid spread & active candle fill the view
+        const anchorMid = (candleZoom > 1.05 ? liveActivePx : defaultMid) + candlePanY;
+        window._cockpitCandleLastSpan = effectiveSpan;
+        cScale = {
+          min: Math.max(0.00000001, anchorMid - effectiveSpan * 0.5),
+          max: anchorMid + effectiveSpan * 0.5
+        };
         window._cockpitCandleScales[mkt.symbol] = cScale;
       } else {
-        const alpha = 0.08;
-        if (targetCandleMin < cScale.min) cScale.min += (targetCandleMin - cScale.min) * alpha;
-        if (targetCandleMax > cScale.max) cScale.max += (targetCandleMax - cScale.max) * alpha;
-        if (liveActivePx < cScale.min) cScale.min += (liveActivePx - cScale.min) * 0.05;
-        if (liveActivePx > cScale.max) cScale.max += (liveActivePx - cScale.max) * 0.05;
+        // Lock scale: initialize or smoothly accommodate targetCandleMin/targetCandleMax
+        if (!cScale || Math.abs((cScale.min + cScale.max) / 2 - basePx) / basePx > 0.20 ||
+          (activePos && (targetCandleMin < cScale.min || targetCandleMax > cScale.max))) {
+          cScale = { min: targetCandleMin, max: targetCandleMax };
+          window._cockpitCandleScales[mkt.symbol] = cScale;
+        } else {
+          const alpha = 0.08;
+          if (targetCandleMin < cScale.min) cScale.min += (targetCandleMin - cScale.min) * alpha;
+          if (targetCandleMax > cScale.max) cScale.max += (targetCandleMax - cScale.max) * alpha;
+          if (liveActivePx < cScale.min) cScale.min += (liveActivePx - cScale.min) * 0.05;
+          if (liveActivePx > cScale.max) cScale.max += (liveActivePx - cScale.max) * 0.05;
+        }
+        window._cockpitCandleLastSpan = Math.max(0.00000001, cScale.max - cScale.min);
       }
 
       minP = cScale.min;
@@ -3530,13 +3585,86 @@
       ctx.setLineDash([]);
     }
 
-    // 2. LOB Depth Heatmap Lines (Thickness & Transparency Scaled to Money Density)
+    // 2. Per-Candle Liquidity Heatmap (CANDLES mode) + Forward-Only Live DOM Rays
     const lobX = padL + plotW + 82;
     const lobW = W - lobX - 12;
 
     const maxSize = Math.max(...allLobLevels.map(l => l.size || 10));
 
-    // Draw Heatmap Depth Rays across the canvas (100% guaranteed visibility for all pairs)
+    // Record live LOB snapshot for the active candle column & render per-candle heatmap in CANDLES mode
+    if (window.cockpitChartMode !== 'TICK_LINE' && candles.length > 0) {
+      window._cockpitCandleLobHistory = window._cockpitCandleLobHistory || {};
+      const symHist = (window._cockpitCandleLobHistory[mkt.symbol] = window._cockpitCandleLobHistory[mkt.symbol] || {});
+      const activeCandle = candles[candles.length - 1];
+      const activeKey = String(activeCandle.t || (candles.length - 1));
+      symHist[activeKey] = {
+        asks: lob.asks.slice(0, 3).map(a => ({ price: a.price, weight: Math.min(1.0, Math.max(0.15, (a.size || 10) / maxSize)) })),
+        bids: lob.bids.slice(0, 3).map(b => ({ price: b.price, weight: Math.min(1.0, Math.max(0.15, (b.size || 10) / maxSize)) }))
+      };
+      // Prune old keys if buffer grows large
+      const histKeys = Object.keys(symHist);
+      if (histKeys.length > 120) {
+        delete symHist[histKeys[0]];
+      }
+
+      const colW = plotW / candles.length;
+      const bandH = Math.max(7, plotH * 0.022);
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(padL, padT, plotW, plotH);
+      ctx.clip();
+
+      candles.forEach((c, i) => {
+        const cx = padL + i * colW;
+        const cKey = String(c.t || i);
+        const snap = symHist[cKey];
+        const range = Math.max(c.h - c.l, basePx * 0.0005);
+        const upperWick = c.h - Math.max(c.o, c.c);
+        const lowerWick = Math.min(c.o, c.c) - c.l;
+        const askAbsorbed = upperWick / range >= 0.30;
+        const bidAbsorbed = lowerWick / range >= 0.30;
+
+        let colAsks, colBids;
+        if (snap && (snap.asks.length || snap.bids.length)) {
+          colAsks = snap.asks;
+          colBids = snap.bids;
+        } else {
+          // Derive per-column structural Ask/Bid pockets from candle high/low & rejection wicks
+          const askW = Math.min(0.85, 0.22 + (upperWick / range) * 0.65);
+          const bidW = Math.min(0.85, 0.22 + (lowerWick / range) * 0.65);
+          colAsks = [
+            { price: c.h + range * 0.14, weight: askW },
+            { price: c.h + range * 0.42, weight: askW * 0.6 }
+          ];
+          colBids = [
+            { price: c.l - range * 0.14, weight: bidW },
+            { price: c.l - range * 0.42, weight: bidW * 0.6 }
+          ];
+        }
+
+        colAsks.forEach(band => {
+          const yy = yMap(band.price) - bandH / 2;
+          ctx.fillStyle = askAbsorbed
+            ? `rgba(245, 158, 11, ${Math.min(0.45, band.weight * 0.48)})`
+            : `rgba(244, 63, 94, ${Math.min(0.36, band.weight * 0.38)})`;
+          ctx.fillRect(cx + 1, yy, Math.max(2, colW - 2), bandH);
+        });
+        colBids.forEach(band => {
+          const yy = yMap(band.price) - bandH / 2;
+          ctx.fillStyle = bidAbsorbed
+            ? `rgba(245, 158, 11, ${Math.min(0.48, band.weight * 0.50)})`
+            : `rgba(16, 185, 129, ${Math.min(0.38, band.weight * 0.40)})`;
+          ctx.fillRect(cx + 1, yy, Math.max(2, colW - 2), bandH);
+        });
+      });
+      ctx.restore();
+    }
+
+    const rayStartX = (window.cockpitChartMode === 'TICK_LINE')
+      ? padL
+      : Math.max(padL, xMap(Math.max(0, candles.length - 1)) - 4);
+
+    // Draw Live DOM Depth Rays (forward-only from live candle in CANDLES mode, full-width in TICK_LINE)
     const drawHeatmapRay = (item, isBid) => {
       if (!item || !item.price || isNaN(item.price)) return;
       const y = yMap(item.price);
@@ -3592,35 +3720,64 @@
       ctx.setLineDash(item.isVpoc || item.isFloor ? [] : [4, 6]);
 
       ctx.beginPath();
-      ctx.moveTo(padL, y);
+      ctx.moveTo(rayStartX, y);
       ctx.lineTo(padL + plotW, y);
       ctx.stroke();
 
       // Soft ambient liquidity glow band around primary walls
       if (item.isVpoc || item.isFloor) {
-        ctx.fillStyle = isBid ? 'rgba(16, 185, 129, 0.05)' : 'rgba(244, 63, 94, 0.05)';
-        ctx.fillRect(padL, y - 6, plotW, 12);
+        ctx.fillStyle = isBid ? 'rgba(16, 185, 129, 0.06)' : 'rgba(244, 63, 94, 0.06)';
+        ctx.fillRect(rayStartX, y - 6, padL + plotW - rayStartX, 12);
       }
       ctx.restore();
 
-      // Right Shelf Bracket
+      // Right Shelf Bracket (collision-free vertical spacing for Ask/Bid room)
       if (lobW > 35) {
-        const barH = 13;
-        const color = isBid ? '#10b981' : '#f43f5e';
-        const boxAlpha = 0.10 + weight * 0.35;
+        const barH = 14;
+        const minGap = 18;
+        if (!drawHeatmapRay._placedYs) drawHeatmapRay._placedYs = [];
+        let pillY = y;
+        const stepDir = isBid ? 1 : -1; // Push Asks up, Bids down so center spread stays open
+        let attempts = 0;
+        while (
+          attempts < 14 &&
+          drawHeatmapRay._placedYs.some(py => Math.abs(py - pillY) < minGap)
+        ) {
+          pillY += stepDir * minGap;
+          attempts++;
+        }
+        // Only draw if inside plot bounds and not colliding
+        if (
+          pillY >= padT + 10 &&
+          pillY <= H - padB - 10 &&
+          !drawHeatmapRay._placedYs.some(py => Math.abs(py - pillY) < minGap)
+        ) {
+          drawHeatmapRay._placedYs.push(pillY);
+          const color = isBid ? '#10b981' : '#f43f5e';
+          const boxAlpha = 0.14 + weight * 0.32;
 
-        ctx.fillStyle = isBid ? `rgba(16, 185, 129, ${boxAlpha})` : `rgba(244, 63, 94, ${boxAlpha})`;
-        ctx.strokeStyle = color;
-        ctx.lineWidth = item.isVpoc || item.isFloor ? 1.4 : 0.8;
-        ctx.beginPath();
-        ctx.roundRect(lobX, y - barH / 2, lobW, barH, 2.5);
-        ctx.fill();
-        ctx.stroke();
+          ctx.fillStyle = isBid ? 'rgba(16, 185, 129, 0.08)' : 'rgba(244, 63, 94, 0.08)';
+          ctx.beginPath();
+          ctx.roundRect(lobX, pillY - barH / 2, lobW, barH, 3);
+          ctx.fill();
 
-        ctx.fillStyle = item.isVpoc || item.isFloor ? '#ffffff' : color;
-        ctx.font = 'bold 8.5px JetBrains Mono, monospace';
-        ctx.textAlign = 'center';
-        ctx.fillText(`${item.label} ${item.notional}`, lobX + lobW / 2, y + 3);
+          // Horizontal DOM volume histogram bar scaled to wall weight
+          ctx.fillStyle = isBid ? `rgba(16, 185, 129, ${boxAlpha})` : `rgba(244, 63, 94, ${boxAlpha})`;
+          ctx.beginPath();
+          ctx.roundRect(lobX, pillY - barH / 2, Math.max(8, lobW * weight), barH, 3);
+          ctx.fill();
+
+          ctx.strokeStyle = color;
+          ctx.lineWidth = item.isVpoc || item.isFloor ? 1.4 : 0.85;
+          ctx.beginPath();
+          ctx.roundRect(lobX, pillY - barH / 2, lobW, barH, 3);
+          ctx.stroke();
+
+          ctx.fillStyle = item.isVpoc || item.isFloor ? '#ffffff' : color;
+          ctx.font = 'bold 8.5px JetBrains Mono, monospace';
+          ctx.textAlign = 'center';
+          ctx.fillText(`${item.label} ${item.notional}`, lobX + lobW / 2, pillY + 3);
+        }
       }
     };
 
@@ -3631,8 +3788,12 @@
       ctx.fillText('CLOB LIQUIDITY DEPTH', lobX, padT - 6);
     }
 
-    lob.asks.forEach(a => drawHeatmapRay(a, false));
-    lob.bids.forEach(b => drawHeatmapRay(b, true));
+    drawHeatmapRay._placedYs = [];
+    // Prioritize primary walls & inner Ask/Bid first so secondary pools yield space
+    const sortedAsks = [...lob.asks].sort((a, b) => (b.isVpoc ? 1 : 0) - (a.isVpoc ? 1 : 0) || a.price - b.price);
+    const sortedBids = [...lob.bids].sort((a, b) => (b.isFloor ? 1 : 0) - (a.isFloor ? 1 : 0) || b.price - a.price);
+    sortedAsks.forEach(a => drawHeatmapRay(a, false));
+    sortedBids.forEach(b => drawHeatmapRay(b, true));
 
     // 3. Fast and Slow SMA Curves
     const calcSMA = (period) => {
@@ -4311,9 +4472,12 @@
       elLegExec.textContent = `SMA(${fastPeriod}) > SMA(${slowPeriod}) Close > Open (Zero Look-Ahead)`;
     }
 
-    // ── Interactive Zoom HUD Badge (TICK_LINE mode) ──
-    if (window.cockpitChartMode === 'TICK_LINE') {
-      const curZoom = Math.max(0.3, Math.min(25.0, window._cockpitUserZoom || 1.0));
+    // ── Interactive Zoom HUD Badge (TICK_LINE & 15M CANDLES modes) ──
+    {
+      const isTick = (window.cockpitChartMode === 'TICK_LINE');
+      const curZoom = isTick
+        ? Math.max(0.3, Math.min(25.0, window._cockpitUserZoom || 1.0))
+        : Math.max(0.5, Math.min(12.0, window._cockpitCandleZoom || 1.0));
       const badgeW = 124;
       const badgeH = 22;
       const badgeX = canvas.width - padR - badgeW - 10;

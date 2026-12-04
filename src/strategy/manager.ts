@@ -410,13 +410,20 @@ export function applySimPairDirectives(directives: Record<string, any>): void {
     const symbol = sym.toUpperCase();
     simPairDirectivesCache[symbol] = dir;
 
-    // 1. If cool-off requested by sim, trigger in shockwaveDetector (only if directional bans are enabled)
-    if (dir.coolOffActive && flags.syncDirectionalBans) {
+    // 1. If cool-off requested by sim, trigger in shockwaveDetector (only for valid LONG/SHORT/BOTH sides & non-zero setups)
+    const dirSide = String(dir.bannedSide || '').toUpperCase();
+    const dirReason = String(dir.reason || '');
+    if (
+      dir.coolOffActive &&
+      flags.syncDirectionalBans &&
+      (dirSide === 'LONG' || dirSide === 'SHORT' || dirSide === 'BOTH') &&
+      !dirReason.includes('(0% confidence)')
+    ) {
       const explicitExpires = Number(dir.expiresAt || dir.coolOffExpiresAt || 0);
       shockwaveDetector.triggerSimDirectiveCoolOff(
         symbol,
-        dir.bannedSide || 'BOTH',
-        dir.reason || 'Sim Lab Alpha Directive cool-off',
+        dirSide,
+        dirReason || 'Sim Lab Alpha Directive cool-off',
         15,
         explicitExpires > Date.now() ? explicitExpires : undefined,
       );
@@ -452,7 +459,7 @@ export function applySimPairDirectives(directives: Record<string, any>): void {
         ...(flags.syncIndicators && typeof dir.layer4 === 'boolean' ? { layer4: dir.layer4 } : {}),
         ...(typeof dir.maxLeverage === 'number' ? { maxLeverage: Math.min(dir.maxLeverage, config.MAX_LEVERAGE) } : {}),
         ...(typeof dir.slMultiplier === 'number' ? { slMultiplier: Math.max(0.8, Math.min(2.5, dir.slMultiplier)) } : {}),
-        ...(typeof dir.minConfidenceGate === 'number' ? { minConfidenceGate: Math.max(50, Math.min(95, dir.minConfidenceGate)) } : {}),
+        ...(typeof dir.minConfidenceGate === 'number' ? { minConfidenceGate: Math.max(50, Math.min(76, dir.minConfidenceGate)) } : {}),
         ...(dir.assignedStrategyId ? {
           assignedStrategyId: dir.assignedStrategyId === 'champion_robust_island_sma_v2'
             ? 'champion_confirmed_retest_harvest30'
