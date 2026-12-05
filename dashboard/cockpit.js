@@ -1342,6 +1342,44 @@
   }
 
   // ── Render Radar Table with Interactive Flash & Fade ──
+  function renderPreMoveBuildupRadar(markets) {
+    const grid = getEl('cockpit-premove-grid');
+    const countEl = getEl('cockpit-premove-count');
+    if (!grid) return;
+
+    const candidates = (markets || [])
+      .filter(m => m && m.preMoveRadar && Number(m.preMoveRadar.score) >= 35)
+      .sort((a, b) => Number(b.preMoveRadar.score) - Number(a.preMoveRadar.score))
+      .slice(0, 4);
+
+    if (countEl) {
+      countEl.textContent = candidates.length > 0 ? `${candidates.length} COILING` : 'QUIET';
+    }
+
+    if (candidates.length === 0) {
+      grid.innerHTML = `<div class="mono" style="grid-column:1/-1; font-size:10px; color:var(--cp-muted); padding:4px 2px;">No pairs currently showing high pre-move buildup (Score &ge; 35). Monitoring squeeze, OI &amp; CLOB skew...</div>`;
+      return;
+    }
+
+    grid.innerHTML = candidates.map(m => {
+      const r = m.preMoveRadar;
+      const isBull = r.bias === 'BULLISH_COIL';
+      const isBear = r.bias === 'BEARISH_COIL';
+      const biasColor = isBull ? 'var(--cp-emerald, #10b981)' : (isBear ? 'var(--cp-crimson, #f43f5e)' : '#f59e0b');
+      const chipsHtml = (r.chips || []).slice(0, 4).map(c => `<span class="cockpit-premove-chip mono">${c}</span>`).join('');
+      return `
+        <div class="cockpit-premove-card" onclick="if(typeof selectCockpitPair==='function'){selectCockpitPair('${m.symbol}', true);}">
+          <div style="display:flex; justify-content:space-between; align-items:center;">
+            <span class="mono" style="font-weight:800; font-size:11px; color:#fff;">${m.symbol}</span>
+            <span class="mono" style="font-weight:800; font-size:10px; color:${biasColor};">${r.score}% COIL</span>
+          </div>
+          <div class="mono" style="font-size:9.5px; font-weight:700; color:${biasColor};">${r.bias}</div>
+          <div style="display:flex; flex-wrap:wrap; gap:4px;">${chipsHtml}</div>
+        </div>
+      `;
+    }).join('');
+  }
+
   function renderCockpitRadar(markets) {
     const tbody = getEl('cockpit-radar-tbody');
     if (!tbody) return;
@@ -1527,10 +1565,25 @@
     const btcBias = macro.btcBias || md.btcBias || directives.bias || 'BULLISH';
     const altPolicy = macro.altPolicy || md.altPolicy || directives.altPolicy || 'ALLOW_ALL';
     const scoreFloor = Math.round(Number(macro.scoreFloor || md.scoreFloor || directives.scoreFloor || 65));
+    const isStarvActive = Boolean(directives.starvationModeActive || macro.starvationModeActive || md.starvationModeActive);
+    const starvAllowed = (directives.starvationBreakerEnabled ?? macro.starvationBreakerEnabled ?? md.starvationBreakerEnabled) !== false;
+    const starvGate = directives.recommendedStarvationGate ?? macro.recommendedStarvationGate ?? scoreFloor;
+    const starvRisk = directives.riskMultiplier ?? 0.5;
+    const starvBadge = isStarvActive
+      ? `<span class="marquee-badge" style="background:rgba(245,158,11,0.22); color:#fbbf24; border:1px solid rgba(245,158,11,0.5);">⚡ STARV ACTIVE (${starvGate}% · ${starvRisk}x)</span>`
+      : starvAllowed
+      ? `<span class="marquee-badge" style="background:rgba(16,185,129,0.14); color:#34d399; border:1px solid rgba(16,185,129,0.35);">STARV ARMED (${starvGate}%)</span>`
+      : `<span class="marquee-badge" style="background:rgba(148,163,184,0.14); color:#94a3b8; border:1px solid rgba(148,163,184,0.3);">STARV OFF</span>`;
+    const vp = directives.vReversalPolicy || macro.vReversalPolicy || md.vReversalPolicy;
+    const vRevBadge = vp && vp.enabled && vp.allowedMode !== 'NONE'
+      ? `<span class="marquee-badge" style="background:rgba(56,189,248,0.16); color:#38bdf8; border:1px solid rgba(56,189,248,0.4);">⚡ V-REV: ${escapeHtml(vp.allowedMode === 'BOTH' ? 'DUAL' : vp.allowedMode)} (${vp.riskMultiplier}x)</span>`
+      : '';
 
     items.push(`
       <span class="marquee-item">
         <span class="marquee-badge" style="background:rgba(16,185,129,0.18); color:#34d399; border:1px solid rgba(16,185,129,0.45);">STRATEGIC MACRO DIRECTIVE</span>
+        ${starvBadge}
+        ${vRevBadge}
         <strong style="color:var(--white);">REGIME:</strong>&nbsp;<span style="color:#38bdf8; font-weight:700;">${escapeHtml(regime)}</span>&nbsp;·&nbsp;
         <strong style="color:var(--white);">BTC BIAS:</strong>&nbsp;<span style="color:#34d399; font-weight:700;">${escapeHtml(btcBias)}</span>&nbsp;·&nbsp;
         <strong style="color:var(--white);">ALT POLICY:</strong>&nbsp;<span style="color:#fbbf24; font-weight:700;">${escapeHtml(altPolicy)}</span>&nbsp;·&nbsp;
@@ -2270,6 +2323,7 @@
 
     // 9. Update Radar Table (Interactive Flash & Fade)
     renderCockpitRadar(normMarkets);
+    renderPreMoveBuildupRadar(normMarkets);
 
     // 10. Update Bottom Intelligence Cards (Interactive Flash & Fade)
     renderBottomIntelligenceCards(state, activeMkt, activePos, isSupercharged, activeLimitOrder, activeEval);

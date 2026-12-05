@@ -84,6 +84,27 @@ export interface TechnicalIndicators {
   smcSignal?: 'SWEEP_LOW_REVERSAL' | 'SWEEP_HIGH_REVERSAL' | 'FAIR_VALUE_GAP_TAP' | 'NONE';
   smc?: SMCAnalysis;
   cvdTrend?: 'BUY' | 'SELL' | 'NEUTRAL';
+  prevRvol?: number;
+  prevCandleGreen?: boolean;
+  engulfBear?: boolean;
+}
+
+export interface VReversalPolicy {
+  enabled: boolean;
+  allowedMode: 'V_BOTTOM_ONLY' | 'V_TOP_ONLY' | 'BOTH' | 'NONE';
+  vBottomMinWickPct: number;
+  vBottomMaxRsi: number;
+  vBottomMinRvol: number;
+  vTopPrevMinRvol: number;
+  vTopMinRsi: number;
+  minConfidence: number;
+  riskMultiplier: number;
+  slAtrMult: number;
+  tp1R: number;
+  tp2R: number;
+  maxHoldMinutes: number;
+  fastTrackMinutes: number;
+  fastTrackImpulsePct: number;
 }
 
 export interface StandaloneSignal {
@@ -118,6 +139,10 @@ export interface StandaloneSignal {
   exit50CloseEnabled?: boolean;
   gap30Price?: number;
   gap50Price?: number;
+  vReversalCarveOut?: boolean;
+  vReversalMode?: 'V_BOTTOM_WICK_STRICT' | 'V_TOP_2BAR_CLIMAX_ENGULF';
+  vReversalRiskMultiplier?: number;
+  vReversalMaxHoldMinutes?: number;
   timestamp: number;
 }
 
@@ -130,6 +155,65 @@ export interface StrategyDirectives {
   source: 'STANDALONE_LOCAL' | 'SIMLAB_SUPERCHARGED';
   lastUpdated: number;
   notes?: string;
+  starvationModeActive?: boolean;
+  starvationBreakerEnabled?: boolean;
+  recommendedStarvationGate?: number;
+  riskMultiplier?: number;
+  vReversalPolicy?: VReversalPolicy;
+}
+
+/**
+ * Pure AI-policy evaluator for counter-trend V-Bottom / V-Top carve-outs during active directional bans.
+ * Zero hardcoded thresholds — all bounds come from SimLab AI Brain's `vReversalPolicy`.
+ */
+export function evaluateVReversalCarveOut(
+  signal: Pick<StandaloneSignal, 'action' | 'confidence' | 'indicators'>,
+  policy?: VReversalPolicy
+): { allowed: boolean; mode?: 'V_BOTTOM_WICK_STRICT' | 'V_TOP_2BAR_CLIMAX_ENGULF'; reason?: string } {
+  if (!policy || !policy.enabled || policy.allowedMode === 'NONE') {
+    return { allowed: false };
+  }
+  if (signal.confidence < policy.minConfidence) {
+    return { allowed: false };
+  }
+  const ind = signal.indicators;
+  if (!ind) return { allowed: false };
+
+  if (signal.action === 'LONG' && (policy.allowedMode === 'V_BOTTOM_ONLY' || policy.allowedMode === 'BOTH')) {
+    const cvdOk = (ind.cvdTrend as any) !== 'STRONG_SELL';
+    if (
+      ind.lowerWickPct >= policy.vBottomMinWickPct &&
+      ind.rsi14 <= policy.vBottomMaxRsi &&
+      ind.rvol >= policy.vBottomMinRvol &&
+      ind.candleColor === 'GREEN' &&
+      cvdOk
+    ) {
+      return {
+        allowed: true,
+        mode: 'V_BOTTOM_WICK_STRICT',
+        reason: `V-Bottom Wick Strict (Wick ${ind.lowerWickPct.toFixed(1)}% >= ${policy.vBottomMinWickPct}%, RSI ${ind.rsi14.toFixed(1)} <= ${policy.vBottomMaxRsi}, RVOL ${ind.rvol.toFixed(2)} >= ${policy.vBottomMinRvol})`,
+      };
+    }
+  }
+
+  if (signal.action === 'SHORT' && (policy.allowedMode === 'V_TOP_ONLY' || policy.allowedMode === 'BOTH')) {
+    const cvdOk = (ind.cvdTrend as any) !== 'STRONG_BUY';
+    if (
+      ind.prevCandleGreen === true &&
+      (ind.prevRvol ?? 0) >= policy.vTopPrevMinRvol &&
+      ind.engulfBear === true &&
+      ind.rsi14 >= policy.vTopMinRsi &&
+      cvdOk
+    ) {
+      return {
+        allowed: true,
+        mode: 'V_TOP_2BAR_CLIMAX_ENGULF',
+        reason: `V-Top 2-Bar Climax Engulf (PrevRVOL ${(ind.prevRvol ?? 0).toFixed(2)} >= ${policy.vTopPrevMinRvol}, RSI ${ind.rsi14.toFixed(1)} >= ${policy.vTopMinRsi})`,
+      };
+    }
+  }
+
+  return { allowed: false };
 }
 
 // ─── Default Standalone Directives ─────────────────────────────────────────────
@@ -1161,7 +1245,11 @@ export class StandaloneTradingEngine {
     const recentVols = volumes.slice(-20);
     const avgVol = recentVols.reduce((s, v) => s + v, 0) / (recentVols.length || 1);
     const lastVol = volumes[lastIdx];
+    const prevVol = lastIdx >= 1 ? volumes[lastIdx - 1] : 0;
     const rvol = avgVol > 0 ? Number((lastVol / avgVol).toFixed(2)) : 1.0;
+    const prevRvol = avgVol > 0 ? Number((prevVol / avgVol).toFixed(2)) : 1.0;
+    const prevCandleGreen = lastIdx >= 1 ? closes[lastIdx - 1] > opens[lastIdx - 1] : false;
+    const engulfBear = lastIdx >= 1 ? (closes[lastIdx] < lows[lastIdx - 1] && closes[lastIdx] < opens[lastIdx]) : false;
 
     // Swing high / low of last 20 candles
     const recentHighs = highs.slice(-20);
@@ -1197,6 +1285,9 @@ export class StandaloneTradingEngine {
       adx14,
       atr14,
       rvol,
+      prevRvol,
+      prevCandleGreen,
+      engulfBear,
       upperWickPct: wick.upperWickPct,
       lowerWickPct: wick.lowerWickPct,
       bodyPct: wick.bodyPct,
@@ -2367,6 +2458,135 @@ export class StandaloneTradingEngine {
       timestamp,
     };
   }
+}
+
+export interface PreMoveRadarResult {
+  score: number;
+  bias: 'BULLISH_COIL' | 'BEARISH_COIL' | 'SQUEEZE_WATCH';
+  isNr7Squeeze: boolean;
+  oiChange24hPct: number;
+  cvdTrend: string;
+  l2DepthRatio: number;
+  liqMagnetDistPct: number | null;
+  chips: string[];
+}
+
+export function computePreMoveRadar(params: {
+  klines: KlineBar[];
+  price: number;
+  change24h: number;
+  oiChange24h?: number;
+  cvdTrend?: string;
+  fundingRate?: number;
+  l2DepthRatio?: number;
+  atr14?: number;
+  liqMagnetDistPct?: number | null;
+}): PreMoveRadarResult {
+  const {
+    klines,
+    price,
+    change24h,
+    oiChange24h = 0,
+    cvdTrend = 'NEUTRAL',
+    fundingRate = 0,
+    l2DepthRatio = 1.0,
+    atr14 = 0,
+    liqMagnetDistPct = null,
+  } = params;
+
+  let score = 0;
+  let bullVotes = 0;
+  let bearVotes = 0;
+  const chips: string[] = [];
+
+  // 1. Volatility Squeeze (NR7 / ATR compression) -> max 30 pts
+  let isNr7Squeeze = false;
+  if (Array.isArray(klines) && klines.length >= 8) {
+    const recent7 = klines.slice(-8, -1); // closed 7 bars
+    const ranges = recent7.map(k => Math.max(0, Number(k.high) - Number(k.low)));
+    const latestRange = ranges[ranges.length - 1];
+    const minRange = Math.min(...ranges);
+    if (latestRange > 0 && latestRange <= minRange * 1.02) {
+      isNr7Squeeze = true;
+      score += 25;
+      chips.push('NR7 SQUEEZE');
+    }
+  }
+  if (!isNr7Squeeze && price > 0 && atr14 > 0 && (atr14 / price) <= 0.0045) {
+    score += 18;
+    chips.push('LOW VOL COIL');
+  }
+
+  // 2. Stealth OI + CVD Positioning on flat spot -> max 30 pts
+  const isFlatSpot = Math.abs(change24h) <= 1.8;
+  if (isFlatSpot && oiChange24h >= 1.5) {
+    score += 18;
+    chips.push(`OI +${oiChange24h.toFixed(1)}%`);
+  } else if (oiChange24h >= 3.0) {
+    score += 10;
+    chips.push(`OI +${oiChange24h.toFixed(1)}%`);
+  }
+
+  const cvdUpper = String(cvdTrend || 'NEUTRAL').toUpperCase();
+  if (cvdUpper.includes('BUY')) {
+    score += 12;
+    bullVotes += 2;
+    chips.push('CVD BUY');
+  } else if (cvdUpper.includes('SELL')) {
+    score += 12;
+    bearVotes += 2;
+    chips.push('CVD SELL');
+  }
+
+  if (fundingRate <= -0.00015) {
+    score += 8;
+    bullVotes += 1;
+    chips.push('NEG FUND');
+  } else if (fundingRate >= 0.0004) {
+    score += 8;
+    bearVotes += 1;
+    chips.push('CROWD LONG');
+  }
+
+  // 3. CLOB L2 Depth Skew -> max 20 pts
+  if (l2DepthRatio >= 1.35) {
+    score += 20;
+    bullVotes += 1;
+    chips.push(`L2 ${l2DepthRatio.toFixed(2)}x`);
+  } else if (l2DepthRatio <= 0.75) {
+    score += 20;
+    bearVotes += 1;
+    chips.push(`L2 ${l2DepthRatio.toFixed(2)}x`);
+  } else if (l2DepthRatio >= 1.18 || l2DepthRatio <= 0.85) {
+    score += 10;
+    chips.push(`L2 ${l2DepthRatio.toFixed(2)}x`);
+  }
+
+  // 4. Liquidation Cluster Magnet <= 1.5% -> max 20 pts
+  if (typeof liqMagnetDistPct === 'number' && Number.isFinite(liqMagnetDistPct)) {
+    if (liqMagnetDistPct <= 1.5) {
+      score += 20;
+      chips.push(`LIQ ${liqMagnetDistPct.toFixed(1)}%`);
+    } else if (liqMagnetDistPct <= 2.5) {
+      score += 10;
+      chips.push(`LIQ ${liqMagnetDistPct.toFixed(1)}%`);
+    }
+  }
+
+  const clampedScore = Math.max(0, Math.min(100, Math.round(score)));
+  const bias: PreMoveRadarResult['bias'] =
+    bullVotes > bearVotes ? 'BULLISH_COIL' : (bearVotes > bullVotes ? 'BEARISH_COIL' : 'SQUEEZE_WATCH');
+
+  return {
+    score: clampedScore,
+    bias,
+    isNr7Squeeze,
+    oiChange24hPct: Number(oiChange24h.toFixed(2)),
+    cvdTrend: cvdUpper,
+    l2DepthRatio: Number(l2DepthRatio.toFixed(2)),
+    liqMagnetDistPct: typeof liqMagnetDistPct === 'number' ? Number(liqMagnetDistPct.toFixed(2)) : null,
+    chips: chips.slice(0, 4),
+  };
 }
 
 export const standaloneEngine = new StandaloneTradingEngine();

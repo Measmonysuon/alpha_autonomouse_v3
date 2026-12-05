@@ -323,7 +323,8 @@ export class PortfolioHarvester {
         const { getActiveStrategy } = require('../strategy/manager');
         activeStratL5 = getActiveStrategy()?.layer5;
       } catch {}
-      const targetR = activeStratL5?.dynamicTakeProfit1R || pairDir?.accelerateBreakevenR || this.config.accelerateBreakevenR || 1.35;
+      const vRevTp1R = (trade as any).vReversalCarveOut ? (Number((trade as any).vReversalTp1R) || 1.0) : null;
+      const targetR = vRevTp1R ?? (activeStratL5?.dynamicTakeProfit1R || pairDir?.accelerateBreakevenR || this.config.accelerateBreakevenR || 1.35);
       const feeBufferPct = (activeStratL5?.breakevenFeeBufferPct ?? (this.config.breakevenFeeBufferPct ?? 0.75));
 
       // Dynamic Trailing SL: Accelerate to breakeven if profit >= targetR or pnlPct >= minHarvestPct
@@ -433,8 +434,19 @@ export class PortfolioHarvester {
             continue;
           }
         }
-      } else if (isFixedRrMode) {
-        // Mode B: Fixed R:R / Dual TP Strategy (targets received from Sim Lab / strategy config)
+      }
+      // Mode V-Reversal Time-Stop (AI-driven maxHoldMinutes)
+      const vRevMaxHoldMs = Number((trade as any).vReversalMaxHoldMinutes || 0) * 60_000;
+      if ((trade as any).vReversalCarveOut && vRevMaxHoldMs > 0 && (Date.now() - (trade.openedAt || Date.now())) >= vRevMaxHoldMs) {
+        logger.info(`⏱️ [V-REVERSAL TIME-STOP] ${trade.symbol} ${trade.action} held >= ${(trade as any).vReversalMaxHoldMinutes}m without hitting TP2/SL. Closing at market.`);
+        tradeExecutor.execute50PercentTerminalClose(trade.symbol, currentPrice).catch((err: any) => {
+          logger.error(`execute50PercentTerminalClose failed: ${err.message}`);
+        });
+        continue;
+      }
+
+      if (isFixedRrMode || (trade as any).vReversalCarveOut) {
+        // Mode B: Fixed R:R / Dual TP Strategy (targets received from Sim Lab / strategy config / V-Reversal policy)
         if (currentPrice > 0 && isEligibleForTakeProfit) {
           const tp1 = posTarget?.tier1Price ?? (trade.takeProfit1 && trade.takeProfit1 > 0 ? trade.takeProfit1 : trade.takeProfit);
           const tp2 = posTarget?.tier2Price ?? (trade.takeProfit2 && trade.takeProfit2 > 0 ? trade.takeProfit2 : undefined);

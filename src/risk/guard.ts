@@ -173,12 +173,33 @@ export class RiskGuard {
       return { category: 'RISK_GUARD', reason: 'Signal action is HOLD or unspecified' };
     }
 
-    // 1. Banned direction check
+    // 1. Banned direction check (with AI-driven V-Reversal Carve-Out)
     if (directives.bannedSides && directives.bannedSides.includes(action)) {
-      return {
-        category: 'DIRECTIONAL_BAN',
-        reason: `🛑 Blocked by Sim Lab Directional Ban: ${action} is currently prohibited (${directives.regime || 'REGIME'}).`,
-      };
+      const { evaluateVReversalCarveOut } = require('../engine/standalone-engine');
+      const vRevCheck = evaluateVReversalCarveOut(signal, directives.vReversalPolicy);
+      if (vRevCheck.allowed && directives.vReversalPolicy) {
+        const vp = directives.vReversalPolicy;
+        signal.vReversalCarveOut = true;
+        signal.vReversalMode = vRevCheck.mode;
+        signal.vReversalRiskMultiplier = vp.riskMultiplier;
+        signal.vReversalMaxHoldMinutes = vp.maxHoldMinutes;
+        // Apply AI-driven V-Reversal SL/TP1/TP2 geometry when ATR is available
+        if (signal.entryPrice > 0 && signal.indicators?.atr14 > 0) {
+          const slDist = signal.indicators.atr14 * vp.slAtrMult;
+          signal.stopLoss = action === 'LONG' ? signal.entryPrice - slDist : signal.entryPrice + slDist;
+          signal.takeProfit1 = action === 'LONG' ? signal.entryPrice + slDist * vp.tp1R : signal.entryPrice - slDist * vp.tp1R;
+          signal.takeProfit2 = action === 'LONG' ? signal.entryPrice + slDist * vp.tp2R : signal.entryPrice - slDist * vp.tp2R;
+          signal.takeProfit = signal.takeProfit1;
+          signal.isDualTp = true;
+          signal.noFixedTp = false;
+        }
+        logger.info(`⚡ [AI V-REVERSAL CARVE-OUT] ${signal.symbol} ${action} bypassed ${directives.regime} ban: ${vRevCheck.reason} (Risk: ${vp.riskMultiplier}x, SL: ${vp.slAtrMult}x ATR, TP1: +${vp.tp1R}R, TP2: +${vp.tp2R}R)`);
+      } else {
+        return {
+          category: 'DIRECTIONAL_BAN',
+          reason: `🛑 Blocked by Sim Lab Directional Ban: ${action} is currently prohibited (${directives.regime || 'REGIME'}).`,
+        };
+      }
     }
 
     // 2. 15m AI Shield Trap Cool-Off

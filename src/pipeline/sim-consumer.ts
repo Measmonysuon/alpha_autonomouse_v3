@@ -534,9 +534,14 @@ export async function fetchAlphaBundle(): Promise<AlphaBundleResponse | null> {
     if (flags.syncStrategyStudio && bundle.strategy) {
       engineUpdates.activeStrategy = bundle.strategy.activeStrategyName || bundle.strategy.activeStrategyId;
       engineUpdates.scoreFloor = bundle.strategy.dynamicScoreFloor || bundle.strategy.minConfidenceGate || (isStarvation ? 65 : 75);
+      engineUpdates.starvationModeActive = isStarvation;
+      engineUpdates.riskMultiplier = riskMultiplier;
     }
     if (flags.syncMacroRegime && bundle.macro) {
       engineUpdates.regime = bundle.macro.regime || 'TRENDING_BULL';
+      engineUpdates.starvationBreakerEnabled = (bundle.macro as any)?.starvationBreakerEnabled;
+      engineUpdates.recommendedStarvationGate = (bundle.macro as any)?.recommendedStarvationGate ?? bundle.strategy?.minConfidenceGate;
+      engineUpdates.vReversalPolicy = (bundle.macro as any)?.vReversalPolicy;
       engineUpdates.notes = isStarvation
         ? `Starvation Breaker Active (Gate: ${bundle.strategy?.minConfidenceGate}%, Risk: ${riskMultiplier}x)`
         : (bundle.macro.coolingReason || bundle.macro.marketBias || 'Central Alpha Pipeline Synced');
