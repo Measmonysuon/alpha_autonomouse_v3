@@ -3505,10 +3505,16 @@ function triggerBackgroundOnChainSync(): void {
         }
         try {
           const testModel = model || 'meta-llama/Llama-3.3-70B-Instruct';
+          const cleanBase = String(body.customBaseUrl || body.secondaryCustomBaseUrl || body.url || '').trim().replace(/\/+$/, '');
+          const isCustomHfEndpoint = Boolean(cleanBase && !cleanBase.includes('localhost:11434') && !cleanBase.includes('127.0.0.1:11434'));
+          const primaryUrl = isCustomHfEndpoint
+            ? (cleanBase.endsWith('/chat/completions') ? cleanBase : cleanBase.endsWith('/v1') ? `${cleanBase}/chat/completions` : `${cleanBase}/v1/chat/completions`)
+            : 'https://router.huggingface.co/v1/chat/completions';
+          const reqTimeout = primaryUrl.includes('.hf.space') ? 25000 : 12000;
           let pingRes;
           try {
             pingRes = await axios.post(
-              'https://router.huggingface.co/v1/chat/completions',
+              primaryUrl,
               {
                 model: testModel,
                 messages: [{ role: 'user', content: 'Respond with: "OK"' }],
@@ -3516,10 +3522,11 @@ function triggerBackgroundOnChainSync(): void {
               },
               {
                 headers: { Authorization: `Bearer ${hfKey}` },
-                timeout: 10000,
+                timeout: reqTimeout,
               }
             );
           } catch (routerErr: any) {
+            if (isCustomHfEndpoint) throw routerErr;
             pingRes = await axios.post(
               `https://api-inference.huggingface.co/models/${testModel}/v1/chat/completions`,
               {
@@ -3529,12 +3536,13 @@ function triggerBackgroundOnChainSync(): void {
               },
               {
                 headers: { Authorization: `Bearer ${hfKey}` },
-                timeout: 10000,
+                timeout: 12000,
               }
             );
           }
           const latencyMs = Date.now() - startTime;
-          const replyText = pingRes.data?.choices?.[0]?.message?.content?.trim() || 'OK';
+          const rawReply = pingRes.data?.choices?.[0]?.message?.content || 'OK';
+          const replyText = rawReply.replace(/<think>[\s\S]*?<\/think>/gi, '').replace(/^[\s\S]*?<\/think>/i, '').trim() || 'OK';
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({
             success: true,
