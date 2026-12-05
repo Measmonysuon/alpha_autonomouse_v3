@@ -542,7 +542,7 @@ export class LocalAIBrain {
     const primaryUrl = isCustomHfEndpoint
       ? (cleanBase.endsWith('/chat/completions') ? cleanBase : cleanBase.endsWith('/v1') ? `${cleanBase}/chat/completions` : `${cleanBase}/v1/chat/completions`)
       : 'https://router.huggingface.co/v1/chat/completions';
-    const reqTimeout = primaryUrl.includes('.hf.space') ? 25000 : 12000;
+    const reqTimeout = primaryUrl.includes('.hf.space') ? 45000 : 12000;
 
     let response;
     try {
