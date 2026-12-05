@@ -153,6 +153,12 @@ Response deducts $0.15 USDC from ledger and returns full decision payload:
 
 ---
 
+## Adaptive Intelligence & Architecture Updates
+- **Open-Weights AI Model & Sandbox**: `https://huggingface.co/measmonysuon/decibel-cio-v4` (DeepSeek-R1-Distill-Qwen-1.5B MLX LoRA) & Interactive ZeroGPU Demo at `https://huggingface.co/spaces/measmonysuon/decibel-cio-v4-demo`.
+- **Zero-Install Remote MCP**: Connects directly via remote HTTPS Streamable MCP (`https://simlab.measmony.me/mcp`) or SSE (`https://simlab.measmony.me/mcp/sse`) without local `stdio` code execution.
+- **AI-Controlled Starvation Breaker (`65–78%`)**: Adaptive starvation gating with 20-minute directional ban hysteresis (`SHORT_ONLY` in dumps, `LONG_ONLY` in pumps), net-R counterfactual exit weighting (`VOLATILITY_ATR_TRAIL`), and 3-win shadow quarantine recovery.
+- **Cockpit & Pre-Move Buildup Radar**: Tracks `NR7` volatility squeezes, stealth `OI`/`CVD` divergence, `L2` orderbook skew, liquidation magnets, Per-Candle CLOB Heatmaps, and AI-calibrated ADX (`24.0–26.5`) + strict `±0.35%` Fast SMA Retest.
+
 ## Strategy Attribution & Live Proof
 - **Active Strategy**: Robust Island SMA Retest & 30% Dynamic Harvest Champion V3
 - **Fleet Closed Trades**: 442 verified on-chain & simulated executions
