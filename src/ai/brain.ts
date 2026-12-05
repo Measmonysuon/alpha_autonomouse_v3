@@ -558,6 +558,7 @@ export class LocalAIBrain {
           headers: {
             Authorization: `Bearer ${apiKey}`,
             'Content-Type': 'application/json',
+            'X-Client-Id': process.env.SIMLAB_CLIENT_ID || 'client-v3',
           },
           timeout: reqTimeout,
         }
@@ -577,6 +578,7 @@ export class LocalAIBrain {
           headers: {
             Authorization: `Bearer ${apiKey}`,
             'Content-Type': 'application/json',
+            'X-Client-Id': process.env.SIMLAB_CLIENT_ID || 'client-v3',
           },
           timeout: 10000,
         }

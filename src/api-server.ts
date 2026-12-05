@@ -3521,7 +3521,10 @@ function triggerBackgroundOnChainSync(): void {
                 max_tokens: 15,
               },
               {
-                headers: { Authorization: `Bearer ${hfKey}` },
+                headers: {
+                  Authorization: `Bearer ${hfKey}`,
+                  'X-Client-Id': process.env.SIMLAB_CLIENT_ID || 'client-v3',
+                },
                 timeout: reqTimeout,
               }
             );
