@@ -512,7 +512,7 @@ export class LocalAIBrain {
     } else if (providerStr === 'claude' || providerStr === 'anthropic') {
       return this.evaluateWithClaude(signal, role, directives);
     } else if (providerStr === 'huggingface' || providerStr === 'hf') {
-      return this.evaluateWithHuggingFace(signal, role, directives, customApiKey, customModel);
+      return this.evaluateWithHuggingFace(signal, role, directives, customApiKey, customModel, customBaseUrl);
     } else if (providerStr === 'ollama' || providerStr === 'custom') {
       return this.evaluateWithOllama(signal, role, directives, customModel, customBaseUrl);
     } else {
@@ -520,13 +520,14 @@ export class LocalAIBrain {
     }
   }
 
-  // ── Hugging Face Inference API Provider ──────────────────────────────────────
+  // ── Hugging Face Inference API / Private Space Provider ──────────────────────
   private async evaluateWithHuggingFace(
     signal: StandaloneSignal,
     role: 'PRIMARY_VALIDATOR' | 'SECOND_OPINION',
     directives?: StrategyDirectives,
     customApiKey?: string,
     customModel?: string,
+    customBaseUrl?: string,
   ): Promise<AIBrainEvaluation> {
     const { loadAISettings } = require('./settings');
     const aiSettings = loadAISettings();
@@ -536,10 +537,17 @@ export class LocalAIBrain {
     }
     const model = customModel || aiSettings.model || 'deepseek-ai/DeepSeek-V4-Flash:cheapest';
     const prompt = this.buildPrompt(signal, role, directives);
+    const cleanBase = (customBaseUrl || '').trim().replace(/\/+$/, '');
+    const isCustomHfEndpoint = Boolean(cleanBase && !cleanBase.includes('localhost:11434') && !cleanBase.includes('127.0.0.1:11434'));
+    const primaryUrl = isCustomHfEndpoint
+      ? (cleanBase.endsWith('/chat/completions') ? cleanBase : cleanBase.endsWith('/v1') ? `${cleanBase}/chat/completions` : `${cleanBase}/v1/chat/completions`)
+      : 'https://router.huggingface.co/v1/chat/completions';
+    const reqTimeout = primaryUrl.includes('.hf.space') ? 25000 : 12000;
+
     let response;
     try {
       response = await axios.post(
-        'https://router.huggingface.co/v1/chat/completions',
+        primaryUrl,
         {
           model,
           messages: [{ role: 'user', content: prompt }],
@@ -551,10 +559,11 @@ export class LocalAIBrain {
             Authorization: `Bearer ${apiKey}`,
             'Content-Type': 'application/json',
           },
-          timeout: 10000,
+          timeout: reqTimeout,
         }
       );
     } catch (routerErr: any) {
+      if (isCustomHfEndpoint) throw routerErr;
       const legacyUrl = `https://api-inference.huggingface.co/models/${model}/v1/chat/completions`;
       response = await axios.post(
         legacyUrl,
